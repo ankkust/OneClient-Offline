@@ -207,7 +207,7 @@ fn finish_setup(
     // Root-scoped work cannot look up the route's context after spawning.
     let router = RouterContext::get();
     // Completion belongs to the app: navigating away must not cancel the save.
-    spawn_forever(async move {
+    spawn_global(async move {
         tracing::info!(plans = plans.len(), "saving setup choices");
         for plan in &plans {
             let saved =
@@ -249,7 +249,7 @@ fn finish_setup(
         let _ = router.replace(Route::Home {});
         // Invalidation refetches network-backed queries. It must never gate
         // Finish. Home already loads its own art with a bundled fallback.
-        spawn_forever(async { invalidate_cluster_queries().await });
+        spawn_global(async { invalidate_cluster_queries().await });
     });
 }
 
