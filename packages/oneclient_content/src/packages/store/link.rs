@@ -18,13 +18,27 @@ pub(crate) fn shares_content(cluster: &ClusterRow, content_type: ContentType) ->
     content_type.is_global() && crate::modpacks::shares_game_dir(cluster)
 }
 
-pub async fn sharing_cluster_ids(db: &DbPool) -> Result<Vec<i64>, sqlx::Error> {
+pub async fn sharing_cluster_ids(
+    db: &DbPool,
+    group: Option<&str>,
+) -> Result<Vec<i64>, sqlx::Error> {
     Ok(oneclient_db::dao::cluster::list_all(db)
         .await?
         .into_iter()
-        .filter(crate::modpacks::shares_game_dir)
+        .filter(|cluster| {
+            crate::modpacks::shares_game_dir(cluster)
+                && paths::cluster_shared_group(&cluster.folder_name).as_deref() == group
+        })
         .map(|cluster| cluster.id)
         .collect())
+}
+
+pub async fn sharing_with(db: &DbPool, cluster: &ClusterRow) -> Result<Vec<i64>, sqlx::Error> {
+    sharing_cluster_ids(
+        db,
+        paths::cluster_shared_group(&cluster.folder_name).as_deref(),
+    )
+    .await
 }
 
 /// What a live add actually did, so a caller can say so instead of promising
@@ -74,6 +88,12 @@ pub async fn sweep_staging_files(dir: &Path) {
 /// written to a staging name and renamed into place so the destination is never missing even for a moment
 #[tracing::instrument(level = "debug")]
 pub async fn link_or_copy(src: &Path, dest: &Path) -> ContentResult<()> {
+    materialize_file(src, dest, false).await
+}
+
+/// Same as [`link_or_copy`], except `copy` never makes a link
+#[tracing::instrument(level = "debug")]
+pub async fn materialize_file(src: &Path, dest: &Path, copy: bool) -> ContentResult<()> {
     if let Some(parent) = dest.parent() {
         polyio::create_dir_all(parent).await?;
     }
@@ -81,8 +101,11 @@ pub async fn link_or_copy(src: &Path, dest: &Path) -> ContentResult<()> {
     let staging = staging_path(dest);
     remove_entry(&staging).await?;
 
-    if polyio::symlink_file(src, &staging).await.is_err() {
-        polyio::copy(src, &staging).await?;
+    if (copy || polyio::symlink_file(src, &staging).await.is_err())
+        && let Err(err) = polyio::copy(src, &staging).await
+    {
+        remove_entry(&staging).await.ok();
+        return Err(err.into());
     }
 
     if let Err(err) = polyio::rename(&staging, dest).await {
@@ -128,12 +151,13 @@ pub async fn drop_unmanaged_mod(
     }
 }
 
-async fn materialized_root(
+/// Where the last launch put this cluster's files of `content_type`
+pub async fn materialized_root(
     cluster: &ClusterRow,
     content_type: ContentType,
 ) -> Option<(PathBuf, &'static str)> {
     if shares_content(cluster, content_type) {
-        return paths::shared_minecraft_dir()
+        return paths::cluster_shared_dir(&cluster.folder_name)
             .ok()
             .map(|dir| (dir, manifest::GLOBAL_MANIFEST_NAME));
     }
@@ -150,7 +174,7 @@ async fn materialized_root(
         .map(|dir| (dir, manifest::MANIFEST_NAME))
 }
 
-async fn session_owns(cluster: &ClusterRow, db: &DbPool) -> bool {
+pub(super) async fn session_owns(cluster: &ClusterRow, db: &DbPool) -> bool {
     let Ok(game_dir) = paths::cluster_game_dir(&cluster.folder_name, cluster.is_isolated()) else {
         return false;
     };
@@ -305,6 +329,42 @@ pub async fn try_link_materialized(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn copy_mode_replaces_a_link_with_an_independent_copy() {
+        let root = polyio::testing::ScratchDir::new("copy_mod_files");
+        polyio::create_dir_all(root.path()).await.unwrap();
+        let src = root.join("cache.jar");
+        let dest = root.join("mods/mod.jar");
+        polyio::write(&src, b"cached".as_slice()).await.unwrap();
+        link_or_copy(&src, &dest).await.unwrap();
+
+        materialize_file(&src, &dest, true).await.unwrap();
+        assert_ne!(
+            polyio::file_id(&src).await.unwrap(),
+            polyio::file_id(&dest).await.unwrap()
+        );
+        polyio::write(&dest, b"edited".as_slice()).await.unwrap();
+        assert_eq!(polyio::read(&src).await.unwrap(), b"cached");
+    }
+
+    #[tokio::test]
+    async fn failed_copy_preserves_destination_and_clears_staging() {
+        let root = polyio::testing::ScratchDir::new("failed_mod_copy");
+        polyio::create_dir_all(root.path()).await.unwrap();
+        let dest = root.join("mod.jar");
+        polyio::write(&dest, b"existing".as_slice()).await.unwrap();
+        polyio::write(staging_path(&dest), b"stale".as_slice())
+            .await
+            .unwrap();
+        assert!(
+            materialize_file(&root.join("missing.jar"), &dest, true)
+                .await
+                .is_err()
+        );
+        assert_eq!(polyio::read_to_string(&dest).await.unwrap(), "existing");
+        assert!(polyio::symlink_metadata(staging_path(&dest)).await.is_err());
+    }
+
     fn cluster() -> ClusterRow {
         ClusterRow {
             id: 1,
@@ -324,6 +384,7 @@ mod tests {
             description: None,
             tags: "[]".into(),
             cover_path: None,
+            takes_bundles: 0,
         }
     }
 

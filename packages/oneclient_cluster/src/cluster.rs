@@ -16,6 +16,18 @@ use crate::stage::ClusterStage;
 
 pub use oneclient_common::paths::DEDICATED_MARKER;
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DirTarget {
+    Dedicated,
+    Shared(Option<String>),
+}
+
+impl Default for DirTarget {
+    fn default() -> Self {
+        Self::Shared(None)
+    }
+}
+
 // takes a cluster out of the shared `mods` folder
 pub async fn remove_mods_link(folder_name: &str) {
     let Ok(link) = paths::shared_mods_link(folder_name) else {
@@ -59,6 +71,10 @@ pub struct Cluster {
     pub description: Option<String>,
     pub tags: Vec<String>,
     pub cover_path: Option<String>,
+    #[serde(default)]
+    pub dir_target: DirTarget,
+    #[serde(default)]
+    pub takes_bundles: bool,
 }
 
 impl PartialEq for Cluster {
@@ -81,12 +97,26 @@ mod serde_duration_secs {
 }
 
 impl Cluster {
+    pub fn default_name(&self) -> String {
+        format!("{} {}", self.mc_version, self.mc_loader)
+    }
+
+    pub fn has_own_name(&self) -> bool {
+        self.user_created || self.name != self.default_name()
+    }
+
     pub fn try_from_row(row: ClusterRow) -> Result<Self, ClusterError> {
         let mc_loader = GameLoader::from_repr(row.mc_loader as u8)
             .ok_or(ClusterError::InvalidLoader(row.mc_loader))?;
         let stage =
             ClusterStage::from_repr(row.stage).ok_or(ClusterError::InvalidStage(row.stage))?;
         let kind = ClusterKind::from_repr(row.kind).ok_or(ClusterError::InvalidKind(row.kind))?;
+        let dir_target =
+            if kind.is_isolated() || paths::cluster_uses_dedicated_dir(&row.folder_name) {
+                DirTarget::Dedicated
+            } else {
+                DirTarget::Shared(paths::cluster_shared_group(&row.folder_name))
+            };
 
         Ok(Self {
             id: row.id,
@@ -106,6 +136,8 @@ impl Cluster {
             description: row.description,
             tags: serde_json::from_str(&row.tags).unwrap_or_default(),
             cover_path: row.cover_path,
+            dir_target,
+            takes_bundles: row.takes_bundles != 0,
         })
     }
 
@@ -121,12 +153,28 @@ impl Cluster {
         self.is_isolated() || paths::cluster_uses_dedicated_dir(&self.folder_name)
     }
 
+    pub fn shared_group(&self) -> Option<String> {
+        if self.uses_dedicated_dir() {
+            return None;
+        }
+        paths::cluster_shared_group(&self.folder_name)
+    }
+
+    pub fn missing_shared_group(&self) -> Option<String> {
+        self.shared_group()
+            .filter(|group| paths::shared_group_dir(Some(group)).is_ok_and(|dir| !dir.is_dir()))
+    }
+
+    pub fn shares_dir_with(&self, other: &Self) -> bool {
+        self.dir_target != DirTarget::Dedicated && self.dir_target == other.dir_target
+    }
+
     pub fn is_isolated(&self) -> bool {
         self.kind.is_isolated()
     }
 
     pub fn uses_bundles(&self) -> bool {
-        self.kind.uses_bundles()
+        self.kind.uses_bundles() || self.takes_bundles
     }
 
     pub fn lacks_mod_loader(&self) -> bool {

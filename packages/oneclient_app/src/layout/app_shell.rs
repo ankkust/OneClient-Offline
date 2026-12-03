@@ -11,7 +11,7 @@ use crate::Route;
 use crate::components::Button;
 use crate::components::{
     ART_PREVIEW_EDGE, AppNavbar, CodeBlock, CrashDialog, DynamicArt, FileDropOverlay, Icon,
-    IconType, OverlayPopup, accept_drop, copy_button,
+    IconType, OverlayPopup, accept_drop, copy_button, use_provide_home_stack, use_provide_lobby,
 };
 use crate::i18n::{t, tf};
 use crate::layout::AnimatedAppOutlet;
@@ -19,17 +19,21 @@ use crate::use_settings_snapshot;
 use oneclient_core::clusters::Cluster;
 use oneclient_core::images::BACKGROUND_IMAGE_EDGE;
 
+use crate::components::upload_mclogs::use_mclogs_feedback;
 use crate::hooks::{
     ActiveClusterState, BROWSER_COMPAT_DEFAULT, BrowserCompatState, BrowserStateStore,
-    BrowserTypeState, DataPackWorldState, use_active_cluster_id, use_clusters, use_dispatch,
-    use_game_snapshot, use_launcher, use_provide_active_cluster, use_provide_browser_compat,
-    use_provide_browser_state, use_provide_browser_type, use_provide_datapack_world, use_splash,
+    BrowserTypeState, DataPackWorldState, settled_or_loading, use_active_cluster_id, use_clusters,
+    use_current_account, use_dispatch, use_game_snapshot, use_launcher, use_provide_active_cluster,
+    use_provide_browser_compat, use_provide_browser_state, use_provide_browser_type,
+    use_provide_datapack_world, use_splash, use_upload_log,
 };
-use crate::theme::colors;
+use crate::theme::{colors, rounded, text_size};
 use crate::utils::home_cluster;
 use oneclient_events::LaunchStage;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
+use tokio::sync::Notify;
 
 #[derive(PartialEq)]
 pub struct AppShell;
@@ -39,6 +43,8 @@ impl Component for AppShell {
         let saved = use_settings_snapshot().settings.selected_cluster_id;
         let mut active_cluster = use_state(move || saved);
         use_provide_active_cluster(ActiveClusterState(active_cluster));
+        use_provide_lobby();
+        use_provide_home_stack();
         let clusters = crate::hooks::settled_or_loading(&use_clusters());
         let resolved = clusters.as_ref().map(|clusters| {
             home_cluster(clusters, *active_cluster.read()).map(|cluster| cluster.id)
@@ -63,6 +69,13 @@ impl Component for AppShell {
 
         let datapack_world = use_state(HashMap::new);
         use_provide_datapack_world(DataPackWorldState(datapack_world));
+
+        use_mclogs_feedback(use_upload_log());
+
+        let dispatch = use_dispatch();
+        if let Some(account) = settled_or_loading(&use_current_account()) {
+            dispatch.sync_chat_owner(account.as_ref());
+        }
 
         // `FileDrop` bubbles so anything a drop zone doesn't `stop_propagation()` lands here
         let mut drop_hovering = use_state(|| false);
@@ -156,7 +169,7 @@ impl Component for LaunchErrorDialog {
                             .vertical()
                             .width(Size::px(560.))
                             .background(colors::page_elevated())
-                            .corner_radius(CornerRadius::new_all(16.))
+                            .corner_radius(rounded(16.))
                             .padding(Gaps::new_all(24.))
                             .spacing(16.)
                             .border(crate::ui::border_all_color(1., colors::component_border()))
@@ -174,7 +187,7 @@ impl Component for LaunchErrorDialog {
                                     .child(
                                         label()
                                             .text(t("oneclient.layout.game_error.title"))
-                                            .font_size(18.)
+                                            .font_size(text_size(18.))
                                             .font_weight(FontWeight::SEMI_BOLD)
                                             .color(colors::fg_primary()),
                                     ),
@@ -182,7 +195,7 @@ impl Component for LaunchErrorDialog {
                             .child(
                                 label()
                                     .text(t("oneclient.layout.game_error.description"))
-                                    .font_size(13.)
+                                    .font_size(text_size(13.))
                                     .color(colors::fg_secondary()),
                             )
                             .child(
@@ -216,6 +229,7 @@ impl Component for LaunchErrorDialog {
 pub(crate) fn appshell_overlay(alpha: f32) -> Rect {
     let alpha = alpha.clamp(0., 1.);
     let scale = |a: u8| (f32::from(a) * alpha).round() as u8;
+    let top = if colors::is_light() { 215 } else { 100 };
 
     rect()
         .width(Size::fill())
@@ -229,7 +243,7 @@ pub(crate) fn appshell_overlay(alpha: f32) -> Rect {
                 .width(Size::fill())
                 .background(
                     LinearGradient::new()
-                        .stop((colors::shade().with_a(scale(100)), 0.))
+                        .stop((colors::shade().with_a(scale(top)), 0.))
                         .stop((colors::page().with_a(scale(255)), 95.0)),
                 ),
         )
@@ -354,11 +368,14 @@ impl Component for ParallaxArt {
         let mut target = use_state(|| (0f32, 0f32));
         let mut current = use_state(|| (0f32, 0f32));
 
+        let target_changed = use_hook(|| Rc::new(Notify::new()));
+        let wake_animation = target_changed.clone();
         let mut anim_task = use_state(|| None::<OwnedTaskHandle>);
         use_side_effect_with_deps(&self.parallax_enabled, move |enabled| {
             if *enabled {
+                let target_changed = target_changed.clone();
                 let handle = spawn(async move {
-                    let platform = Platform::get();
+                    let window = Platform::get().current_window();
 
                     const FRAME: std::time::Duration = std::time::Duration::from_millis(33);
                     const STEP: f32 = 0.12;
@@ -368,11 +385,14 @@ impl Component for ParallaxArt {
                         let (tx, ty) = *target.peek();
                         let (cx, cy) = *current.peek();
 
-                        if (tx - cx).abs() > SETTLE || (ty - cy).abs() > SETTLE {
-                            current.set((cx + (tx - cx) * STEP, cy + (ty - cy) * STEP));
-                            platform.send(UserEvent::RequestRedraw);
+                        let is_moving = (tx - cx).abs() > SETTLE || (ty - cy).abs() > SETTLE;
+                        if !is_moving {
+                            target_changed.notified().await;
+                            continue;
                         }
 
+                        current.set((cx + (tx - cx) * STEP, cy + (ty - cy) * STEP));
+                        window.request_redraw();
                         tokio::time::sleep(FRAME).await;
                     }
                 });
@@ -402,6 +422,9 @@ impl Component for ParallaxArt {
         let fade_opacity = self.fade_opacity;
 
         let render_cb = RenderCallback::new(move |ctx: &mut FillRenderContext| {
+            let RenderTarget::Background { canvas, .. } = &ctx.target else {
+                return;
+            };
             let Some(image) = &image else {
                 return;
             };
@@ -450,7 +473,7 @@ impl Component for ParallaxArt {
             let mut paint = Paint::default();
             paint.set_anti_alias(true);
             let sampling = SamplingOptions::from(CubicResampler::mitchell());
-            ctx.canvas.draw_image_rect_with_sampling_options(
+            canvas.draw_image_rect_with_sampling_options(
                 image,
                 Some((&src, SrcRectConstraint::Strict)),
                 dst,
@@ -482,6 +505,7 @@ impl Component for ParallaxArt {
                             (loc.x as f32 / sw) * 2.0 - 1.0,
                             (loc.y as f32 / sh) * 2.0 - 1.0,
                         ));
+                        wake_animation.notify_one();
                     }
                 })
             })

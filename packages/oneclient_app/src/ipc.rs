@@ -1,4 +1,4 @@
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -13,6 +13,7 @@ const REPLY_OK: &str = "OK";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpcCommand {
     Launch(String),
+    ImportShare(String),
     Focus,
     Close,
     Logs,
@@ -30,6 +31,7 @@ impl IpcCommand {
     fn encode(&self) -> String {
         match self {
             Self::Launch(folder) => format!("LAUNCH {folder}"),
+            Self::ImportShare(code) => format!("SHARE {code}"),
             Self::Focus => "FOCUS".to_string(),
             Self::Close => "CLOSE".to_string(),
             Self::Logs => "LOGS".to_string(),
@@ -41,8 +43,11 @@ impl IpcCommand {
     fn decode(line: &str) -> Option<Self> {
         let line = line.trim_end_matches(['\r', '\n']);
         if let Some(folder) = line.strip_prefix("LAUNCH ") {
-            let folder = folder.trim();
-            return (!folder.is_empty()).then(|| Self::Launch(folder.to_string()));
+            return crate::protocol::launch_folder(folder).map(Self::Launch);
+        }
+        if let Some(code) = line.strip_prefix("SHARE ") {
+            return oneclient_core::sharing::ShareCode::parse(code)
+                .map(|code| Self::ImportShare(code.as_str().to_string()));
         }
         match line {
             "FOCUS" => Some(Self::Focus),
@@ -57,9 +62,10 @@ impl IpcCommand {
 
 #[must_use]
 pub fn request_for(cli: &Cli) -> IpcCommand {
-    match &cli.launch {
-        Some(folder) => IpcCommand::Launch(folder.clone()),
-        None => IpcCommand::Focus,
+    match (&cli.launch, &cli.share) {
+        (Some(folder), _) => IpcCommand::Launch(folder.clone()),
+        (None, Some(code)) => IpcCommand::ImportShare(code.clone()),
+        (None, None) => IpcCommand::Focus,
     }
 }
 
@@ -91,7 +97,7 @@ static INBOX: Mutex<Option<UnboundedReceiver<IpcCommand>>> = Mutex::new(None);
 fn queue() -> &'static UnboundedSender<IpcCommand> {
     QUEUE.get_or_init(|| {
         let (commands, incoming) = unbounded_channel();
-        *INBOX.lock().unwrap() = Some(incoming);
+        *INBOX.lock().unwrap_or_else(PoisonError::into_inner) = Some(incoming);
         commands
     })
 }
@@ -109,7 +115,7 @@ pub fn listen(listener: Listener) {
 #[must_use]
 pub fn take_inbox() -> Option<UnboundedReceiver<IpcCommand>> {
     queue();
-    INBOX.lock().unwrap().take()
+    INBOX.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
 enum BindError {
@@ -275,7 +281,6 @@ mod imp {
 #[cfg(unix)]
 mod imp {
     use super::{BindError, IpcCommand, exchange, handle};
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use tokio::net::{UnixListener, UnixStream};
     use tokio::sync::mpsc::UnboundedSender;
@@ -319,7 +324,7 @@ mod imp {
     /// keep other local users from sending a launch of their choosing
     fn bound(path: &Path) -> std::io::Result<Listener> {
         let listener = UnixListener::bind(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        polyio::set_owner_only(path)?;
 
         Ok(Listener {
             listener,
@@ -383,6 +388,7 @@ mod tests {
         assert_eq!(IpcCommand::decode(""), None);
         assert_eq!(IpcCommand::decode("LAUNCH"), None);
         assert_eq!(IpcCommand::decode("LAUNCH   "), None);
+        assert_eq!(IpcCommand::decode("LAUNCH ../pack"), None);
         assert_eq!(IpcCommand::decode("RESTART"), None);
     }
 
@@ -391,9 +397,21 @@ mod tests {
         assert_eq!(request_for(&Cli::default()), IpcCommand::Focus);
         assert_eq!(
             request_for(&Cli {
-                launch: Some("pack".into())
+                launch: Some("pack".into()),
+                share: None,
             }),
             IpcCommand::Launch("pack".into()),
         );
+    }
+
+    #[test]
+    fn a_share_link_is_forwarded_as_a_code() {
+        let command = request_for(&Cli {
+            launch: None,
+            share: Some("ABCDEFGH".into()),
+        });
+        assert_eq!(command, IpcCommand::ImportShare("ABCDEFGH".into()));
+        assert_eq!(IpcCommand::decode(&command.encode()), Some(command));
+        assert_eq!(IpcCommand::decode("SHARE nope"), None);
     }
 }

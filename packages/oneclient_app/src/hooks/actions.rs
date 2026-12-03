@@ -1,24 +1,32 @@
 //! Core operations go onto freya's UI-thread executor radio state is `!Send`
 //!
-//! Always `spawn_forever` never `spawn` Freya's `spawn` cancels the task when
+//! Always `spawn_global` never `spawn` Freya's `spawn` cancels the task when
 //! the calling component unmounts this work is app-scoped not component-scoped
 
+mod cloud_sync;
+pub use cloud_sync::{
+    CloudSignal, cloud_engine, cloud_sync_signal, forget_deleted_cluster, load_sync_left_out,
+};
 mod external_import;
 pub use external_import::{AlternativePick, ExternalImportJob};
 mod modpacks;
 
-pub(crate) use modpacks::listed;
-pub use modpacks::modpack_job_running;
+pub(crate) use crate::utils::listed;
+pub(crate) use modpacks::modpack_job_in_shared_dir;
+pub use modpacks::{modpack_job_running, remember_reviewed_pack};
 mod release_migration;
 mod share;
-pub use share::exporting;
+pub use share::{
+    add_collaborator, exporting, load_collaborators, load_embedded_files, load_is_shared,
+    load_owner_check, load_setting_files, measure_share, remove_collaborator,
+};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use freya::prelude::{WritableUtils, spawn_forever};
+use freya::prelude::{WritableUtils, spawn_global};
 use freya::query::QueriesStorage;
 use freya::radio::RadioStation;
 use oneclient_cluster::profiles::list_named_profiles;
@@ -27,15 +35,16 @@ use oneclient_cluster::{
 };
 use oneclient_common::domain::{ContentType, GraphicsBackend, ProviderId};
 use oneclient_content::packages::{LiveSync, LocalImportReport};
+use oneclient_core::BUNDLE_APPLY_BUDGET;
 use oneclient_core::relocate::RelocationPlan;
 use oneclient_core::settings::LauncherSettings;
-use oneclient_core::settings::store::{save_global_profile, save_settings_and_apply};
+use oneclient_core::settings::store::{save_current_settings_and_apply, save_global_profile};
 use oneclient_db::models::ClusterId;
 use oneclient_events::{Answer, Level};
 use tokio::sync::mpsc;
 
 use crate::components::IconType;
-use crate::hooks::GraphicsBackendQuery;
+use crate::hooks::{GraphicsBackendQuery, PackageUpdatesQuery};
 use crate::i18n::{t, tf};
 use crate::launcher::off_ui;
 use crate::notifications::{
@@ -43,9 +52,13 @@ use crate::notifications::{
     OptionalModsGroup, OptionalModsOutcome, PackageUpdateGroup, PendingPrompt,
 };
 use crate::state::{
-    AppChannel, AppState, AsyncStatus, FlaggedInstallPrompt, MissingModInstall, RelocationState,
+    AppChannel, AppState, AsyncStatus, FlaggedInstallPrompt, IncompatibleInstallPrompt, MissingModInstall,
+    RelocationState,
 };
+use crate::install::IncompatibleMode;
 use crate::{invalidate_java_queries, launcher};
+
+pub static COPIES_REQUEST: Mutex<Option<(i64, Vec<String>)>> = Mutex::new(None);
 
 /// Over-disabling is the cheaper mistake a dead button beats a second game
 const LAUNCH_HOLD: Duration = Duration::from_secs(2);
@@ -55,9 +68,6 @@ const LAUNCH_HOLD: Duration = Duration::from_secs(2);
 const UPDATE_CHECK_BUDGET: Duration = Duration::from_secs(8);
 const BUNDLE_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const BUNDLE_SYNC_BUDGET: Duration = Duration::from_secs(30);
-/// The downloads need one too the net stack alone retries for minutes and the
-/// launch button is already claimed by then
-const BUNDLE_APPLY_BUDGET: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Default)]
 struct BundleCheckLog {
@@ -126,11 +136,20 @@ fn clusters_pinned_to_java(
 
 /// The pump alone owns the toast timers so adding or removing a toast has to
 /// tell it to re-arm hover-pause is a timer property not component state
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PumpSignal {
     Reconcile,
     PauseToasts,
     ResumeToasts,
+    Chat(super::chat::ChatJob),
+    JoinInvite(i32),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackageCheck {
+    pub hash: String,
+    pub name: String,
+    pub modpack: Option<String>,
 }
 
 #[derive(Clone)]
@@ -167,20 +186,23 @@ impl Actions {
         }
     }
 
-    fn nudge(&self, signal: PumpSignal) {
+    pub(super) fn nudge(&self, signal: PumpSignal) {
         let _ = self.pump.send(signal);
     }
 
     fn bundle_check_due(&self, cluster_id: ClusterId) -> bool {
         self.bundle_checks
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .due(cluster_id, Instant::now())
     }
 
     fn record_bundle_checks(&self, cluster_ids: impl IntoIterator<Item = ClusterId>) {
         let now = Instant::now();
-        let mut log = self.bundle_checks.lock().unwrap();
+        let mut log = self
+            .bundle_checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         for cluster_id in cluster_ids {
             log.record(cluster_id, now);
         }
@@ -207,7 +229,7 @@ impl Actions {
 
     pub fn reload_settings(&self) {
         let station = self.station;
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
             {
                 let mut guard = station.clone().write_channel(AppChannel::Settings);
@@ -230,7 +252,7 @@ impl Actions {
 
     pub fn save_settings(&self) {
         let actions = self.clone();
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
             {
                 let mut guard = actions.station.clone().write_channel(AppChannel::Settings);
@@ -238,8 +260,7 @@ impl Actions {
                 guard.settings.error = None;
             }
 
-            let settings = state.settings.read().clone();
-            let result = save_settings_and_apply(&state.services, &settings).await;
+            let result = save_current_settings_and_apply(&state.services, &state.settings).await;
 
             let mut guard = actions.station.clone().write_channel(AppChannel::Settings);
             guard.settings.error = result.err().map(|err| err.to_string());
@@ -265,15 +286,16 @@ impl Actions {
         Some(updated)
     }
 
-    fn persist(&self, _settings: LauncherSettings) {
+    fn persist(&self) {
         let actions = self.clone();
-        spawn_forever(async move {
+        spawn_global(async move {
             // Rapid selections must never let an older write finish last.
             static SAVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
             let _save = SAVE.lock().await;
             let Ok(state) = launcher::state() else { return };
-            let settings = state.settings.read().clone();
-            if let Err(err) = save_settings_and_apply(&state.services, &settings).await {
+            if let Err(err) =
+                save_current_settings_and_apply(&state.services, &state.settings).await
+            {
                 actions.set_settings_error(Some(err.to_string()));
             }
         });
@@ -284,10 +306,11 @@ impl Actions {
         if state.settings.read().selected_cluster_id == cluster_id {
             return;
         }
-        if let Some(updated) =
-            self.mutate_settings(|settings| settings.selected_cluster_id = cluster_id)
+        if self
+            .mutate_settings(|settings| settings.selected_cluster_id = cluster_id)
+            .is_some()
         {
-            self.persist(updated);
+            self.persist();
         }
     }
 
@@ -302,21 +325,25 @@ impl Actions {
         if let Ok(state) = launcher::state() {
             state.discord.set_enabled(updated.discord_enabled);
         }
-        self.persist(updated);
+        self.persist();
     }
 
-    pub fn set_settings(&self, settings: LauncherSettings) {
-        let Some(updated) = self.mutate_settings(|s| {
-            let pending = std::mem::take(&mut s.pending_release_migrations);
-            *s = settings;
-            s.pending_release_migrations = pending;
-        }) else {
+    /// Applies the net config before resyncing so the sync fetches the new channel
+    pub fn set_nightly_bundles(&self, enabled: bool) {
+        if self.mutate_settings(|s| s.nightly_bundles = enabled).is_none() {
             return;
-        };
-        if let Ok(state) = launcher::state() {
-            state.discord.set_enabled(updated.discord_enabled);
         }
-        self.persist(updated);
+        let actions = self.clone();
+        spawn_global(async move {
+            let Ok(state) = launcher::state() else { return };
+            if let Err(err) =
+                save_current_settings_and_apply(&state.services, &state.settings).await
+            {
+                actions.set_settings_error(Some(err.to_string()));
+                return;
+            }
+            actions.sync_bundles();
+        });
     }
 
     /// Not persisted the next real save carries the seen versions along
@@ -339,8 +366,8 @@ impl Actions {
             }
         });
 
-        if let (true, Some(updated)) = (changed, updated) {
-            self.persist(updated);
+        if changed && updated.is_some() {
+            self.persist();
         }
     }
 
@@ -358,8 +385,8 @@ impl Actions {
             }
         });
 
-        if let (true, Some(updated)) = (changed, updated) {
-            self.persist(updated);
+        if changed && updated.is_some() {
+            self.persist();
         }
     }
 
@@ -404,36 +431,44 @@ impl Actions {
     }
 
     pub fn skip_microsoft_java(&self) {
-        if let Some(updated) = self.mutate_settings(|settings| settings.skip_microsoft_java = true)
+        if self
+            .mutate_settings(|settings| settings.skip_microsoft_java = true)
+            .is_some()
         {
-            self.persist(updated);
+            self.persist();
         }
     }
 
     pub fn reset_onboarding(&self) {
-        if let Some(updated) = self.mutate_settings(|settings| {
-            settings.seen_onboarding = false;
-            settings.accepted_tos_version = 0;
-            settings.accepted_privacy_version = 0;
-            settings.seen_versions.clear();
-        }) {
-            self.persist(updated);
+        if self
+            .mutate_settings(|settings| {
+                settings.seen_onboarding = false;
+                settings.accepted_tos_version = 0;
+                settings.accepted_privacy_version = 0;
+                settings.seen_versions.clear();
+            })
+            .is_some()
+        {
+            self.persist();
         }
     }
 
     pub fn accept_tos(&self, terms_version: u32, privacy_version: u32) {
         let mut was_declined = false;
 
-        let Some(updated) = self.mutate_settings(|settings| {
-            was_declined = settings.declined_tos;
-            settings.accepted_tos_version = terms_version;
-            settings.accepted_privacy_version = privacy_version;
-            settings.declined_tos = false;
-        }) else {
+        if self
+            .mutate_settings(|settings| {
+                was_declined = settings.declined_tos;
+                settings.accepted_tos_version = terms_version;
+                settings.accepted_privacy_version = privacy_version;
+                settings.declined_tos = false;
+            })
+            .is_none()
+        {
             return;
-        };
+        }
 
-        self.persist(updated);
+        self.persist();
 
         if was_declined {
             self.notify(t("oneclient.actions.tos_accepted.title"))
@@ -445,19 +480,28 @@ impl Actions {
 
     pub fn decline_tos(&self) {
         oneclient_common::consent::decline();
+        crate::view::chat::close_chat_window();
+        {
+            let mut guard = self.station.clone().write_channel(AppChannel::Social);
+            guard.social_open = false;
+            guard.social_popped_notice = false;
+        }
 
-        if let Some(updated) = self.mutate_settings(|settings| {
-            settings.declined_tos = true;
-            settings.accepted_tos_version = 0;
-            settings.accepted_privacy_version = 0;
-        }) {
-            self.persist(updated);
+        if self
+            .mutate_settings(|settings| {
+                settings.declined_tos = true;
+                settings.accepted_tos_version = 0;
+                settings.accepted_privacy_version = 0;
+            })
+            .is_some()
+        {
+            self.persist();
         }
     }
 
     pub fn save_global_profile(&self, profile: GameSettingsProfile) {
         let actions = self.clone();
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
             if let Err(err) = save_global_profile(&state.settings, profile).await {
                 tracing::error!("failed to save the global profile: {err:#}");
@@ -470,7 +514,7 @@ impl Actions {
 
     pub fn update_global_profile(&self, update: ProfileUpdate) {
         let actions = self.clone();
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
             let mut global = state.settings.read().global_game_settings.clone();
             update.apply(&mut global);
@@ -485,7 +529,7 @@ impl Actions {
 
     pub fn create_settings_profile(&self, name: impl Into<String>) {
         let name = name.into();
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
             let global = state.settings.read().global_game_settings.clone();
             match oneclient_cluster::profiles::create_settings_profile(
@@ -508,7 +552,7 @@ impl Actions {
         force_fullscreen: Option<bool>,
     ) {
         let name = name.into();
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
             let global = state.settings.read().global_game_settings.clone();
             match oneclient_cluster::profiles::create_profile_from_global(
@@ -527,7 +571,7 @@ impl Actions {
     }
 
     pub fn upsert_named_profile(&self, profile: GameSettingsProfile) {
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
             match oneclient_cluster::profiles::upsert_named_profile(&state.services.db, &profile)
                 .await
@@ -540,7 +584,7 @@ impl Actions {
 
     pub fn update_named_profile(&self, name: impl Into<String>, update: ProfileUpdate) {
         let name = name.into();
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
             match oneclient_cluster::profiles::update_named_profile(
                 &state.services.db,
@@ -557,7 +601,7 @@ impl Actions {
 
     pub fn delete_named_profile(&self, name: impl Into<String>) {
         let name = name.into();
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
             match oneclient_cluster::profiles::delete_named_profile(&state.services.db, &name).await
             {
@@ -568,7 +612,7 @@ impl Actions {
     }
 
     pub fn update_cluster_profile(&self, cluster_id: ClusterId, update: ProfileUpdate) {
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
             match state.clusters.update_profile(cluster_id, update).await {
                 Ok(_) => super::invalidate_profile_queries().await,
@@ -578,7 +622,7 @@ impl Actions {
     }
 
     pub fn set_graphics_backend(&self, game_dir: PathBuf, backend: GraphicsBackend) {
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
             match oneclient_core::game::write_graphics_backend(&game_dir, backend).await {
                 Ok(()) => QueriesStorage::<GraphicsBackendQuery>::invalidate_all().await,
@@ -593,13 +637,55 @@ impl Actions {
         });
     }
 
+    pub fn save_game_options(&self, game_dir: PathBuf, edits: HashMap<String, String>) {
+        spawn_global(async move {
+            let Ok(state) = launcher::state() else { return };
+            match oneclient_core::game::write_options(&state, &game_dir, &edits).await {
+                Ok(()) => QueriesStorage::<GraphicsBackendQuery>::invalidate_all().await,
+                Err(err) => state
+                    .services
+                    .events
+                    .notify(t("oneclient.actions.game_options_failed"))
+                    .body(err.to_string())
+                    .error()
+                    .send(),
+            }
+        });
+    }
+
+    pub fn export_game_options(&self, game_dir: PathBuf, edits: HashMap<String, String>) {
+        spawn_global(async move {
+            let Ok(state) = launcher::state() else { return };
+            let Some(file) = rfd::AsyncFileDialog::new()
+                .set_title(t("oneclient.clusters.export.save_file_ellipsis"))
+                .set_file_name("options.txt")
+                .add_filter("TXT", &["txt"])
+                .save_file()
+                .await
+            else {
+                return;
+            };
+            if let Err(err) =
+                oneclient_core::game::export_options(&game_dir, &edits, file.path()).await
+            {
+                state
+                    .services
+                    .events
+                    .notify(t("oneclient.actions.game_options_failed"))
+                    .body(err.to_string())
+                    .error()
+                    .send();
+            }
+        });
+    }
+
     pub fn create_and_assign_cluster_profile(
         &self,
         cluster_id: ClusterId,
         profile_name: impl Into<String>,
     ) {
         let profile_name = profile_name.into();
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
             let global = state.settings.read().global_game_settings.clone();
             match state
@@ -615,7 +701,7 @@ impl Actions {
 
     pub fn set_cluster_loader_version(&self, cluster_id: ClusterId, version: impl Into<String>) {
         let version = version.into();
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
             if let Err(err) = state
                 .clusters
@@ -641,7 +727,7 @@ impl Actions {
         target: oneclient_core::ImportTarget,
     ) {
         let folder_name = folder_name.into();
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
             let events = state.services.events.clone();
             match off_ui({
@@ -673,7 +759,7 @@ impl Actions {
     }
 
     pub fn install_java_runtime(&self, vendor: oneclient_java::JavaVendor, major: u32) {
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
             let events = state.services.events.clone();
             match off_ui({
@@ -696,7 +782,7 @@ impl Actions {
     }
 
     pub fn add_custom_java_runtime(&self, path: PathBuf) {
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
             let events = state.services.events.clone();
             match state.java.add_custom_runtime(path).await {
@@ -721,7 +807,7 @@ impl Actions {
 
     pub fn remove_java_runtime(&self, path: impl Into<String>) {
         let path = path.into();
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
             let events = state.services.events.clone();
 
@@ -808,6 +894,43 @@ impl Actions {
             .control_center_open = false;
     }
 
+    pub fn toggle_social(&self) {
+        let open = self.station.peek().social_open;
+        let mut guard = self.station.clone().write_channel(AppChannel::Social);
+        guard.social_open = !open;
+        guard.social_popped_notice = false;
+    }
+
+    pub fn close_social(&self) {
+        self.station
+            .clone()
+            .write_channel(AppChannel::Social)
+            .social_open = false;
+    }
+
+    pub fn pop_out_social(&self) {
+        {
+            let mut guard = self.station.clone().write_channel(AppChannel::Social);
+            guard.social_open = false;
+            guard.social_popped_notice = true;
+        }
+        crate::view::chat::open_chat_window();
+    }
+
+    pub fn dock_social(&self) {
+        crate::view::chat::close_chat_window();
+        let mut guard = self.station.clone().write_channel(AppChannel::Social);
+        guard.social_open = true;
+        guard.social_popped_notice = false;
+    }
+
+    pub fn dismiss_social_notice(&self) {
+        self.station
+            .clone()
+            .write_channel(AppChannel::Social)
+            .social_popped_notice = false;
+    }
+
     pub fn close_notification_center(&self) {
         self.with_engine(|state| state.center_open = false);
     }
@@ -815,6 +938,12 @@ impl Actions {
     pub fn clear_notification_inbox(&self) {
         self.with_engine(|state| {
             state.notifications.clear_inbox(&mut state.inbox);
+        });
+    }
+
+    pub fn clear_chat_notices(&self) {
+        self.with_engine(|state| {
+            state.notifications.clear_chat_notices(&mut state.inbox);
         });
     }
 
@@ -870,7 +999,7 @@ impl Actions {
             return;
         }
 
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
             let content = state.services.content();
 
@@ -902,7 +1031,7 @@ impl Actions {
         self.with_engine(|state| state.notifications.hide_optional_mods());
         let actions = self.clone();
 
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else {
                 actions.close_optional_mods(OptionalModsOutcome::Launch);
                 return;
@@ -1095,7 +1224,7 @@ impl Actions {
         }
     }
 
-    fn push_notification(&self, spec: NotificationSpec) {
+    pub fn push_notification(&self, spec: NotificationSpec) {
         self.with_engine(|state| {
             state.notifications.push_custom(&mut state.inbox, spec);
         });
@@ -1118,6 +1247,17 @@ impl Actions {
             selected.set(Some(cluster_id));
         }
         self.select_cluster(Some(cluster_id));
+        self.launch_with(cluster_id, None);
+    }
+
+    pub fn launch_cluster_for_invite(&self, cluster_id: ClusterId, invite_id: i32) {
+        self.launch_with(
+            cluster_id,
+            Some(crate::invite_join::join_jvm_arg(invite_id)),
+        );
+    }
+
+    fn launch_with(&self, cluster_id: ClusterId, extra_jvm_arg: Option<String>) {
         if let Some((title, body)) = cluster_busy(cluster_id) {
             self.notify(title).body(body).send();
             return;
@@ -1141,11 +1281,11 @@ impl Actions {
 
         let station = self.station;
         let actions = self.clone();
-        spawn_forever(async move {
+        spawn_global(async move {
             let started = Instant::now();
             match cluster_busy_elsewhere(cluster_id).await {
                 Some((title, body)) => actions.notify(title).body(body).send(),
-                None => launch(&actions, cluster_id).await,
+                None => launch(&actions, cluster_id, extra_jvm_arg).await,
             }
 
             // An instant failure would hand the button back inside the same
@@ -1161,16 +1301,16 @@ impl Actions {
         });
     }
 
-    pub fn check_cluster_updates(&self, cluster_id: ClusterId) {
+    fn claim_update_check(&self, cluster_id: ClusterId) -> Option<UpdateCheckClaim> {
         if let Some((title, body)) = cluster_busy(cluster_id) {
             self.notify(title).body(body).send();
-            return;
+            return None;
         }
         if exporting(cluster_id) {
             self.notify(t("oneclient.actions.update_check.exporting.title"))
                 .body(t("oneclient.actions.update_check.exporting.body"))
                 .send();
-            return;
+            return None;
         }
         if self.station.peek().installs.cluster_installing(cluster_id)
             || cluster_writing(cluster_id)
@@ -1178,23 +1318,25 @@ impl Actions {
             self.notify(t("oneclient.actions.update_check.installing.title"))
                 .body(t("oneclient.actions.update_check.installing.body"))
                 .send();
-            return;
+            return None;
         }
 
-        let claimed = self
-            .station
+        self.station
             .clone()
             .write_channel(AppChannel::Game)
             .game
-            .begin_update_check(cluster_id);
-        if !claimed {
+            .begin_update_check(cluster_id)
+            .then(|| UpdateCheckClaim::take(cluster_id))
+    }
+
+    pub fn check_cluster_updates(&self, cluster_id: ClusterId) {
+        let Some(claim) = self.claim_update_check(cluster_id) else {
             return;
-        }
-        let claim = UpdateCheckClaim::take(cluster_id);
+        };
 
         let station = self.station;
         let actions = self.clone();
-        spawn_forever(async move {
+        spawn_global(async move {
             match cluster_busy_elsewhere(cluster_id).await {
                 Some((title, body)) => actions.notify(title).body(body).send(),
                 None => {
@@ -1224,6 +1366,131 @@ impl Actions {
                 .finish_update_check(cluster_id);
             drop(claim);
         });
+    }
+
+    pub fn check_package_updates(&self, cluster_id: ClusterId, packages: Vec<PackageCheck>) {
+        if packages.is_empty() {
+            return;
+        }
+        let Some(claim) = self.claim_update_check(cluster_id) else {
+            return;
+        };
+
+        let station = self.station;
+        let actions = self.clone();
+        spawn_global(async move {
+            match cluster_busy_elsewhere(cluster_id).await {
+                Some((title, body)) => actions.notify(title).body(body).send(),
+                None => actions.run_package_check(cluster_id, packages).await,
+            }
+
+            station
+                .clone()
+                .write_channel(AppChannel::Game)
+                .game
+                .finish_update_check(cluster_id);
+            drop(claim);
+        });
+    }
+
+    async fn run_package_check(&self, cluster_id: ClusterId, packages: Vec<PackageCheck>) {
+        let Ok(state) = launcher::state() else { return };
+        let hashes: Vec<String> = packages
+            .iter()
+            .map(|package| package.hash.clone())
+            .collect();
+        let content = state.services.content();
+        let check = off_ui(async move {
+            oneclient_core::refresh_browser_package_updates_for(cluster_id, &hashes, &content).await
+        })
+        .await;
+        QueriesStorage::<PackageUpdatesQuery>::invalidate_all().await;
+
+        let check = match check {
+            Ok(check) => check,
+            Err(err) => {
+                tracing::warn!(cluster_id, error = %err, "package update check failed");
+                self.notify(t("oneclient.actions.update_check.failed.title"))
+                    .body(t("oneclient.actions.update_check.failed.body"))
+                    .error()
+                    .send();
+                return;
+            }
+        };
+
+        let managed = check.managed.len();
+        if managed > 0 {
+            let managed_package = match check.managed.as_slice() {
+                [hash] => packages.iter().find(|package| &package.hash == hash),
+                _ => None,
+            };
+            let body = match managed_package {
+                Some(package) => match &package.modpack {
+                    Some(pack) => tf(
+                        "oneclient.actions.package_check.managed.body.one",
+                        &[&package.name, pack],
+                    ),
+                    None => tf(
+                        "oneclient.actions.package_check.managed.body.bundle",
+                        &[&package.name],
+                    ),
+                },
+                None => tf(
+                    "oneclient.actions.package_check.managed.body.other",
+                    &[&managed],
+                ),
+            };
+            self.notify(t("oneclient.actions.package_check.managed.title"))
+                .body(body)
+                .send();
+        }
+
+        let unchecked = check.unchecked.len();
+        if unchecked > 0 {
+            let unchecked_package = match check.unchecked.as_slice() {
+                [hash] => packages.iter().find(|package| &package.hash == hash),
+                _ => None,
+            };
+            let body = match unchecked_package {
+                Some(package) => tf(
+                    "oneclient.actions.package_check.unchecked.body.one",
+                    &[&package.name],
+                ),
+                None => tf(
+                    "oneclient.actions.package_check.unchecked.body.other",
+                    &[&unchecked],
+                ),
+            };
+            self.notify(t("oneclient.actions.package_check.unchecked.title"))
+                .body(body)
+                .send();
+        }
+        let checked = packages.len().saturating_sub(unchecked + managed);
+        if checked == 0 {
+            return;
+        }
+
+        let updates = check.updates;
+        if updates.is_empty() {
+            let body = match packages.as_slice() {
+                [package] => tf("oneclient.actions.package_check.none.one", &[&package.name]),
+                _ => tf("oneclient.actions.package_check.none.other", &[&checked]),
+            };
+            self.notify(t("oneclient.actions.update_check.none.title"))
+                .body(body)
+                .send();
+            return;
+        }
+
+        let Some(group) =
+            crate::install::package_update_group(cluster_id, &updates, &state.services).await
+        else {
+            return;
+        };
+        let chosen = self.prompt_package_updates(group).await;
+        if !chosen.is_empty() {
+            self.apply_updates_for_launch(&state, &chosen).await;
+        }
     }
 
     pub(super) fn refuse_during_update_check(&self, cluster_id: ClusterId) -> bool {
@@ -1262,7 +1529,7 @@ impl Actions {
 
     pub fn repair_cluster(&self, cluster_id: ClusterId) {
         self.dismiss_game_crash(cluster_id);
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
             oneclient_core::game::repair_cluster(&state, cluster_id).await;
         });
@@ -1291,7 +1558,7 @@ impl Actions {
         }
 
         let actions = self.clone();
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else {
                 actions
                     .station
@@ -1335,6 +1602,7 @@ impl Actions {
                     target.project_id,
                     target.version_id,
                     None,
+                    IncompatibleMode::Refuse,
                 ),
                 Ok(None) => state
                     .services
@@ -1380,7 +1648,7 @@ impl Actions {
         }
 
         let write = ClusterWrite::take(cluster_id);
-        spawn_forever(async move {
+        spawn_global(async move {
             let _write = write;
             let Ok(state) = launcher::state() else { return };
             let events = state.services.events.clone();
@@ -1418,7 +1686,31 @@ impl Actions {
                         &report,
                         deferred && state.games.is_active(cluster_id),
                     );
+                    let imported: Vec<String> =
+                        report.imported.iter().map(|row| row.hash.clone()).collect();
+                    let duplicates = off_ui({
+                        let state = state.clone();
+                        async move { oneclient_core::game::shadowed_bundle_mods(&state, cluster_id).await }
+                    })
+                    .await;
+                    let copied = imported.iter().any(|hash| {
+                        duplicates.copies.contains_key(hash)
+                            || duplicates.copies.values().flatten().any(|copy| copy == hash)
+                    });
+                    // Set before the refetch so the mods list sees it when the new copies arrive
+                    if copied {
+                        *COPIES_REQUEST
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = Some((cluster_id, imported));
+                    }
                     super::invalidate_cluster_queries().await;
+                    if copied {
+                        let mods = crate::routes::Route::ClusterMods { cluster_id };
+                        // Looked up now since closing the window mid-import drops its router
+                        if let Some(router) = crate::layout::window_router() {
+                            crate::routes::push_from_global_task(&router, &mods);
+                        }
+                    }
                 }
                 Err(err) => events
                     .notify(t("oneclient.actions.import_failed"))
@@ -1436,6 +1728,7 @@ impl Actions {
         project_id: impl Into<String>,
         version_id: impl Into<String>,
         world: Option<String>,
+        incompatible: IncompatibleMode,
     ) {
         self.start_install(
             cluster_id,
@@ -1444,6 +1737,7 @@ impl Actions {
             version_id.into(),
             world,
             false,
+            incompatible,
         );
     }
 
@@ -1456,7 +1750,29 @@ impl Actions {
             prompt.version_id,
             None,
             true,
+            prompt.incompatible,
         );
+    }
+
+    pub fn install_incompatible_anyway(&self, prompt: IncompatibleInstallPrompt) {
+        self.dismiss_incompatible_install();
+        self.start_install(
+            prompt.cluster_id,
+            prompt.provider,
+            prompt.project_id,
+            prompt.version_id,
+            None,
+            prompt.allow_flagged,
+            IncompatibleMode::Allow,
+        );
+    }
+
+    pub fn dismiss_incompatible_install(&self) {
+        self.station
+            .clone()
+            .write_channel(AppChannel::Installs)
+            .installs
+            .incompatible = None;
     }
 
     pub fn dismiss_flagged_install(&self) {
@@ -1467,6 +1783,7 @@ impl Actions {
             .flagged = None;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_install(
         &self,
         cluster_id: ClusterId,
@@ -1475,6 +1792,7 @@ impl Actions {
         version_id: String,
         world: Option<String>,
         allow_flagged: bool,
+        incompatible: IncompatibleMode,
     ) {
         if self.refuse_during_update_check(cluster_id) {
             return;
@@ -1487,7 +1805,7 @@ impl Actions {
             .installs
             .begin(cluster_id, provider, project_id.clone());
 
-        spawn_forever(async move {
+        spawn_global(async move {
             let finish = |actions: &Actions| {
                 actions
                     .station
@@ -1516,6 +1834,7 @@ impl Actions {
                         cluster_id,
                         world,
                         allow_flagged,
+                        incompatible,
                     )
                     .await
                 }
@@ -1523,7 +1842,21 @@ impl Actions {
             .await
             {
                 Ok(install) => install,
-                Err(flagged) => {
+                Err(crate::install::InstallBlocked::Incompatible { name }) => {
+                    let mut station = actions.station;
+                    let mut app = station.write_channel(AppChannel::Installs);
+                    app.installs.incompatible = Some(IncompatibleInstallPrompt {
+                        cluster_id,
+                        provider,
+                        project_id: project_id.clone(),
+                        version_id: version_id.clone(),
+                        name,
+                        allow_flagged,
+                    });
+                    app.installs.finish(cluster_id, provider, &project_id);
+                    return;
+                }
+                Err(crate::install::InstallBlocked::Flagged(flagged)) => {
                     let mut station = actions.station;
                     let mut app = station.write_channel(AppChannel::Installs);
                     app.installs.flagged = Some(FlaggedInstallPrompt {
@@ -1535,71 +1868,84 @@ impl Actions {
                         mc_version: flagged.mc_version,
                         explanation: flagged.explanation,
                         alternatives: flagged.alternatives,
+                        incompatible,
                     });
                     app.installs.finish(cluster_id, provider, &project_id);
                     return;
                 }
             };
 
-            // Replaces the download's progress notification in place rather
-            // than arriving as a second one
-            let spec = match &install.result {
-                Ok(name) => NotificationSpec {
-                    title: t("oneclient.actions.installed").to_string(),
-                    body: crate::install::install_body(
-                        name,
-                        &install.dependencies,
-                        &install.missing_dependencies,
-                        install.live_deferred,
-                    ),
-                    level: Level::Info,
-                    icon: Some(IconType::Download01),
-                    progress: None,
-                    actions: Vec::new(),
-                    toast_only: true,
-                },
-                Err(err) => NotificationSpec {
-                    title: t("oneclient.actions.install_failed").to_string(),
-                    body: err.to_string(),
-                    level: Level::Error,
-                    icon: None,
-                    progress: None,
-                    actions: Vec::new(),
-                    toast_only: false,
-                },
-            };
-
-            let session_id = install.session_id.unwrap_or_else(uuid::Uuid::nil);
-            actions.with_engine(|app| {
-                app.notifications
-                    .finish_grouped_as_actions(&mut app.inbox, session_id, Some(spec));
-            });
-
-            if install.result.is_ok() {
-                // Before the refresh below so the version list never renders
-                // the moment where both copies read as active
-                if let Err(err) = oneclient_content::packages::reconcile_duplicate_activity(
-                    cluster_id,
-                    &state.services.content(),
-                )
-                .await
-                {
-                    tracing::warn!(%err, "failed to resolve duplicate package versions");
-                }
-
-                super::invalidate_cluster_content_queries().await;
-                if let Some(world) = world {
-                    super::invalidate_world_contents(cluster_id, world).await;
-                }
-
-                state
-                    .services
-                    .events
-                    .signal(oneclient_events::Signal::ClustersChanged);
-            }
+            actions
+                .settle_install(&state, cluster_id, install, world)
+                .await;
 
             finish(&actions);
         });
+    }
+
+    pub(super) async fn settle_install(
+        &self,
+        state: &Arc<oneclient_core::LauncherState>,
+        cluster_id: ClusterId,
+        install: crate::install::PackageInstall,
+        world: Option<String>,
+    ) {
+        // Replaces the download's progress notification in place rather
+        // than arriving as a second one
+        let spec = match &install.result {
+            Ok(name) => NotificationSpec {
+                title: t("oneclient.actions.installed").to_string(),
+                body: crate::install::install_body(
+                    name,
+                    &install.dependencies,
+                    &install.missing_dependencies,
+                    install.live_deferred,
+                ),
+                level: Level::Info,
+                icon: Some(IconType::Download01),
+                progress: None,
+                actions: Vec::new(),
+                toast_only: true,
+            },
+            Err(err) => NotificationSpec {
+                title: t("oneclient.actions.install_failed").to_string(),
+                body: err.to_string(),
+                level: Level::Error,
+                icon: None,
+                progress: None,
+                actions: Vec::new(),
+                toast_only: false,
+            },
+        };
+
+        let session_id = install.session_id.unwrap_or_else(uuid::Uuid::nil);
+        self.with_engine(|app| {
+            app.notifications
+                .finish_grouped_as_actions(&mut app.inbox, session_id, Some(spec));
+        });
+
+        if install.result.is_ok() {
+            // Before the refresh below so the version list never renders
+            // the moment where both copies read as active
+            if let Err(err) = oneclient_content::packages::reconcile_duplicate_activity(
+                cluster_id,
+                &state.services.content(),
+            )
+            .await
+            {
+                tracing::warn!(%err, "failed to resolve duplicate package versions");
+            }
+
+            super::invalidate_cluster_content_queries().await;
+            if let Some(world) = world {
+                super::invalidate_world_contents(cluster_id, world).await;
+            }
+
+            state
+                .services
+                .events
+                .signal(oneclient_events::Signal::ClustersChanged);
+        }
     }
 
     /// Shares the installs channel with [`Self::install_package`] so every row's
@@ -1628,7 +1974,7 @@ impl Actions {
             .installs
             .begin(cluster_id, provider, project_id.clone());
 
-        spawn_forever(async move {
+        spawn_global(async move {
             let finish = |actions: &Actions| {
                 actions
                     .station
@@ -1680,7 +2026,7 @@ impl Actions {
         }
         let bundle_name = bundle_name.into();
         let write = ClusterWrite::take(cluster_id);
-        spawn_forever(async move {
+        spawn_global(async move {
             let _write = write;
             let Ok(state) = launcher::state() else { return };
             let events = state.services.events.clone();
@@ -1722,7 +2068,7 @@ impl Actions {
         }
         let actions = self.clone();
         let write = ClusterWrite::take(cluster_id);
-        spawn_forever(async move {
+        spawn_global(async move {
             let _write = write;
             let Ok(state) = launcher::state() else { return };
             let result = match off_ui({
@@ -1805,7 +2151,7 @@ impl Actions {
         });
 
         let mut station = self.station;
-        spawn_forever(async move {
+        spawn_global(async move {
             let (progress, mut seen) = tokio::sync::watch::channel((0, 0));
             let mut copy = std::pin::pin!(off_ui(async move {
                 oneclient_core::relocate::relocate(&state, &plan, |copied, total| {
@@ -1868,7 +2214,7 @@ impl Actions {
             }
         };
 
-        spawn_forever(async move {
+        spawn_global(async move {
             let signed_out = off_ui(async move { state.auth.check_expired_sessions().await }).await;
             if signed_out {
                 super::invalidate_auth_queries(None).await;
@@ -1892,7 +2238,7 @@ impl Actions {
             .launcher
             .syncing_bundles = true;
 
-        spawn_forever(async move {
+        spawn_global(async move {
             off_ui(async move {
                 match tokio::time::timeout(
                     BUNDLE_SYNC_BUDGET,
@@ -1985,6 +2331,9 @@ impl Actions {
         let mut changed = false;
         let mut incomplete = !synced;
         let mut failures = Vec::new();
+        let started = Instant::now();
+        let budget_left =
+            || (!manual).then(|| BUNDLE_APPLY_BUDGET.saturating_sub(started.elapsed()));
         for attempt in 1..=2 {
             let deadline = (!manual).then(|| Instant::now() + BUNDLE_APPLY_BUDGET);
             failures = match off_ui({
@@ -2033,6 +2382,7 @@ impl Actions {
                     return Some(UpdateCheck {
                         found: changed,
                         failed: true,
+                        bundle_budget: budget_left(),
                     });
                 }
                 Err(err) => vec![format!("{err:#}")],
@@ -2062,6 +2412,7 @@ impl Actions {
             return Some(UpdateCheck {
                 found: changed,
                 failed: incomplete,
+                bundle_budget: budget_left(),
             });
         }
 
@@ -2177,6 +2528,7 @@ impl Actions {
         Some(UpdateCheck {
             found: loader == Some(true) || bundles.found || packages == Some(true),
             failed: loader.is_none() || bundles.failed || packages.is_none(),
+            bundle_budget: bundles.bundle_budget,
         })
     }
 
@@ -2435,7 +2787,7 @@ impl Actions {
         }
         let actions = self.clone();
         let write = ClusterWrite::take(update.cluster_id);
-        spawn_forever(async move {
+        spawn_global(async move {
             let _write = write;
             let Ok(state) = launcher::state() else { return };
 
@@ -2513,7 +2865,7 @@ impl Actions {
     pub fn skip_package_update(&self, cluster_id: ClusterId, hash: impl Into<String>) {
         let hash = hash.into();
         let actions = self.clone();
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
             if let Err(err) = oneclient_core::skip_browser_package_update(
                 cluster_id,
@@ -2588,6 +2940,7 @@ async fn cluster_busy_elsewhere(cluster_id: ClusterId) -> Option<(&'static str, 
 struct UpdateCheck {
     found: bool,
     failed: bool,
+    bundle_budget: Option<Duration>,
 }
 
 static UPDATE_CHECKS: Mutex<BTreeSet<ClusterId>> = Mutex::new(BTreeSet::new());
@@ -2596,14 +2949,20 @@ struct UpdateCheckClaim(ClusterId);
 
 impl UpdateCheckClaim {
     fn take(cluster_id: ClusterId) -> Self {
-        UPDATE_CHECKS.lock().unwrap().insert(cluster_id);
+        UPDATE_CHECKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(cluster_id);
         Self(cluster_id)
     }
 }
 
 impl Drop for UpdateCheckClaim {
     fn drop(&mut self) {
-        UPDATE_CHECKS.lock().unwrap().remove(&self.0);
+        UPDATE_CHECKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
     }
 }
 
@@ -2615,7 +2974,7 @@ impl ClusterWrite {
     fn take(cluster_id: ClusterId) -> Self {
         *CLUSTER_WRITES
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .entry(cluster_id)
             .or_default() += 1;
         Self(cluster_id)
@@ -2624,7 +2983,9 @@ impl ClusterWrite {
 
 impl Drop for ClusterWrite {
     fn drop(&mut self) {
-        let mut writes = CLUSTER_WRITES.lock().unwrap();
+        let mut writes = CLUSTER_WRITES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(count) = writes.get_mut(&self.0) {
             *count -= 1;
             if *count == 0 {
@@ -2635,42 +2996,66 @@ impl Drop for ClusterWrite {
 }
 
 fn cluster_writing(cluster_id: ClusterId) -> bool {
-    CLUSTER_WRITES.lock().unwrap().contains_key(&cluster_id)
+    CLUSTER_WRITES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(&cluster_id)
 }
 
 #[must_use]
 pub fn update_check_running(cluster_id: ClusterId) -> bool {
-    UPDATE_CHECKS.lock().unwrap().contains(&cluster_id)
+    UPDATE_CHECKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&cluster_id)
 }
 
-async fn launch(actions: &Actions, cluster_id: ClusterId) {
+async fn launch(actions: &Actions, cluster_id: ClusterId, extra_jvm_arg: Option<String>) {
     let Ok(state) = launcher::state() else { return };
     let events = state.services.events.clone();
 
     events.game_stage(cluster_id, oneclient_events::LaunchStage::Checking);
 
-    let was_signed_out = state
-        .auth
-        .default_account()
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|a| a.needs_sign_in());
-
-    let account = match state.auth.default_account_for_launch().await {
-        Ok(account) => account,
+    let current = match state.auth.default_account().await {
+        Ok(Some(current)) => current,
+        Ok(None) => {
+            events.game_failed(
+                cluster_id,
+                t("oneclient.actions.launch.no_account").to_string(),
+            );
+            return;
+        }
         Err(err) => {
             events.game_failed(cluster_id, format!("{err:#}"));
             return;
         }
     };
 
-    let Some(account) = account else {
-        events.game_failed(
-            cluster_id,
-            t("oneclient.actions.launch.no_account").to_string(),
-        );
-        return;
+    let chosen = if extra_jvm_arg.is_some() {
+        Ok(Some(current))
+    } else {
+        crate::account_prompt::choose_before_launch(actions, &state, cluster_id, current).await
+    };
+    let chosen = match chosen {
+        Ok(Some(chosen)) => chosen,
+        Ok(None) => {
+            events.game_stage(cluster_id, oneclient_events::LaunchStage::Exited);
+            return;
+        }
+        Err(err) => {
+            events.game_failed(cluster_id, format!("{err:#}"));
+            return;
+        }
+    };
+
+    let was_signed_out = chosen.needs_sign_in();
+
+    let account = match state.auth.account_for_launch(chosen.id).await {
+        Ok(account) => account,
+        Err(err) => {
+            events.game_failed(cluster_id, format!("{err:#}"));
+            return;
+        }
     };
 
     // The renewal may have just signed the account out or back in the accounts
@@ -2680,6 +3065,9 @@ async fn launch(actions: &Actions, cluster_id: ClusterId) {
     }
 
     crate::microsoft_java::offer_for_pinned_cluster(actions, cluster_id).await;
+
+    let _cloud_hold = actions.sync_before_launch(&state, cluster_id).await;
+    actions.share_update_before_launch(&state, cluster_id).await;
 
     let content = state.services.content();
     tokio::spawn(async move {
@@ -2693,14 +3081,10 @@ async fn launch(actions: &Actions, cluster_id: ClusterId) {
 
     // Before the game process never after Minecraft reads its mods once at
     // startup
-    if actions
-        .run_update_checks(&state, cluster_id, false)
-        .await
-        .is_none()
-    {
+    let Some(check) = actions.run_update_checks(&state, cluster_id, false).await else {
         events.game_stage(cluster_id, oneclient_events::LaunchStage::Exited);
         return;
-    }
+    };
 
     // After the updates so the player never faces two modals at once
     if actions
@@ -2713,11 +3097,21 @@ async fn launch(actions: &Actions, cluster_id: ClusterId) {
     }
 
     off_ui(async move {
-        if let Err(err) = oneclient_core::launch_cluster(&state, cluster_id, &account, true).await {
+        let extra = extra_jvm_arg.as_deref();
+        if let Err(err) = oneclient_core::launch_cluster_with(
+            &state,
+            cluster_id,
+            &account,
+            true,
+            extra,
+            check.bundle_budget,
+        )
+        .await
+        {
             // A missing file is the one failure the launcher can fix itself and a
             // path inside our metadata folder gives the user nothing to act on
             if err.indicates_missing_files() {
-                repair_and_relaunch(&state, cluster_id, &account, err).await;
+                repair_and_relaunch(&state, cluster_id, &account, err, extra).await;
                 return;
             }
 
@@ -2734,6 +3128,7 @@ async fn repair_and_relaunch(
     cluster_id: ClusterId,
     account: &oneclient_auth::MinecraftAccount,
     original: oneclient_core::LauncherError,
+    extra_jvm_arg: Option<&str>,
 ) {
     let events = state.services.events.clone();
 
@@ -2768,7 +3163,10 @@ async fn repair_and_relaunch(
         .body(report.summary())
         .send();
 
-    if let Err(err) = oneclient_core::launch_cluster(state, cluster_id, account, true).await {
+    if let Err(err) =
+        oneclient_core::launch_cluster_with(state, cluster_id, account, true, extra_jvm_arg, None)
+            .await
+    {
         tracing::error!(cluster_id, "launch failed again after repair: {err:#}");
         events.game_failed(cluster_id, format!("{err:#}"));
     }
@@ -3003,6 +3401,8 @@ mod tests {
             description: None,
             tags: Vec::new(),
             cover_path: None,
+            dir_target: Default::default(),
+            takes_bundles: false,
         }
     }
 

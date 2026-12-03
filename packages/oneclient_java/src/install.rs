@@ -15,6 +15,9 @@ pub async fn install_package(
     events: &EventBus,
     progress: Option<&GroupedProgressSession>,
 ) -> JavaResult<PathBuf> {
+    static INSTALLS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _installing = INSTALLS.lock().await;
+
     let java_dir = paths::java_dir()?;
     polyio::create_dir_all(&java_dir).await?;
 
@@ -66,10 +69,28 @@ pub async fn install_package(
     }
     //events.notify("Extracting package...").body(format!("{} {}", package.vendor, major)).send();
 
+    let staging = java_dir.join(format!(
+        "{}.extracting",
+        stem_without_archive(&package.name)
+    ));
+    let _ = polyio::remove_dir_all(&staging).await;
+
     match package.archive {
-        PackageArchive::Zip => polyio::extract_zip(&archive_path, &extract_root).await?,
-        PackageArchive::TarGz => polyio::extract_tar_gz(&archive_path, &extract_root).await?,
+        PackageArchive::Zip => polyio::extract_zip(&archive_path, &staging).await?,
+        PackageArchive::TarGz => polyio::extract_tar_gz(&archive_path, &staging).await?,
     }
+
+    {
+        let staging = staging.clone();
+        tokio::task::spawn_blocking(move || sync_tree(&staging))
+            .await
+            .map_err(|err| polyio::IOError::from(std::io::Error::other(err)))?;
+    }
+
+    if polyio::try_exists(&extract_root).await.unwrap_or(false) {
+        polyio::remove_dir_all(&extract_root).await?;
+    }
+    polyio::rename(&staging, &extract_root).await?;
 
     // Walks the extract root and stats candidates, so it stays off the caller's
     // executor for the same reason the extraction above does
@@ -125,6 +146,19 @@ fn managed_install_root(executable: &Path) -> JavaResult<Option<PathBuf>> {
 #[must_use]
 pub fn is_launcher_managed(executable: &Path) -> bool {
     managed_install_root(executable).is_ok_and(|root| root.is_some())
+}
+
+#[must_use]
+pub(crate) fn installed_vendor(executable: &Path) -> Option<crate::vendors::JavaVendor> {
+    let root = managed_install_root(executable).ok()??;
+    let name = root.file_name()?.to_str()?;
+    if name.starts_with(crate::vendors::MOJANG_INSTALL_PREFIX) {
+        Some(crate::vendors::JavaVendor::Mojang)
+    } else if name.starts_with(crate::vendors::GRAALVM_INSTALL_PREFIX) {
+        Some(crate::vendors::JavaVendor::GraalVm)
+    } else {
+        None
+    }
 }
 
 #[cfg(unix)]
@@ -189,7 +223,7 @@ pub async fn remove_installed_package(executable: &Path) -> JavaResult<bool> {
 }
 
 #[tracing::instrument(level = "debug")]
-fn resolve_installed_executable(extract_root: &Path, package: &JavaPackage) -> PathBuf {
+pub(crate) fn resolve_installed_executable(extract_root: &Path, package: &JavaPackage) -> PathBuf {
     let mut base_path = extract_root.to_path_buf();
 
     if let Ok(entries) = std::fs::read_dir(extract_root) {
@@ -241,6 +275,24 @@ fn resolve_installed_executable(extract_root: &Path, package: &JavaPackage) -> P
         }
 
         base_path.join(java_executable_relative_path())
+    }
+}
+
+fn sync_tree(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => sync_tree(&path),
+            Ok(kind) if kind.is_file() => {
+                if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
+                    let _ = file.sync_all();
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -354,6 +406,36 @@ mod tests {
         assert!(!is_launcher_managed(&theirs));
 
         std::fs::remove_dir_all(&elsewhere).unwrap();
+    }
+
+    #[test]
+    fn a_mojang_install_keeps_its_vendor_whatever_the_jvm_reports() {
+        let java_dir = java_dir();
+        let bin = java_dir
+            .join("mojang-java-runtime-delta-21.0.7")
+            .join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let mojang = bin.join("java");
+        std::fs::write(&mojang, b"").unwrap();
+        let (_, zulu) = install_runtime(&java_dir);
+
+        assert_eq!(
+            installed_vendor(&mojang),
+            Some(crate::vendors::JavaVendor::Mojang)
+        );
+        assert_eq!(installed_vendor(&zulu), None);
+
+        let bin = java_dir
+            .join("graalvm-jdk-21_linux-x64_bin")
+            .join("graalvm-jdk-21.0.12+8.1")
+            .join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let graalvm = bin.join("java");
+        std::fs::write(&graalvm, b"").unwrap();
+        assert_eq!(
+            installed_vendor(&graalvm),
+            Some(crate::vendors::JavaVendor::GraalVm)
+        );
     }
 
     #[test]

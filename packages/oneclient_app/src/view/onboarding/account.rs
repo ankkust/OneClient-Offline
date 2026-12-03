@@ -13,7 +13,7 @@ use crate::hooks::{
 };
 use crate::i18n::t;
 use crate::routes::Route;
-use crate::theme::colors;
+use crate::theme::{colors, text_size};
 use crate::view::onboarding::{
     onboarding_illustration, onboarding_nav_action, onboarding_page, step_heading,
 };
@@ -53,7 +53,7 @@ impl Component for OnboardingAccount {
                 return;
             }
             if has_account {
-                let _ = RouterContext::get().replace(Route::OnboardingBundles {});
+                let _ = RouterContext::get().replace(Route::OnboardingBundlePicker {});
                 return;
             }
             let name = username.peek().trim().to_string();
@@ -75,7 +75,7 @@ impl Component for OnboardingAccount {
                 );
                 submitting.set(false);
                 if succeeded {
-                    let _ = RouterContext::get().replace(Route::OnboardingBundles {});
+                    let _ = RouterContext::get().replace(Route::OnboardingBundlePicker {});
                 }
             });
         });
@@ -162,14 +162,14 @@ fn account_preview(account: &MinecraftAccount) -> impl IntoElement {
                         .child(
                             label()
                                 .text(account.username.clone())
-                                .font_size(16.)
+                                .font_size(text_size(16.))
                                 .font_weight(FontWeight::SEMI_BOLD)
                                 .color(colors::fg_primary()),
                         )
                         .child(
                             label()
                                 .text(account.id.to_string())
-                                .font_size(12.)
+                                .font_size(text_size(12.))
                                 .color(colors::fg_secondary()),
                         ),
                 ),
@@ -210,7 +210,12 @@ fn sign_in_card(
                         .size(13.)
                         .color(colors::danger()),
                 )
-                .child(label().text(message).font_size(12.).color(colors::danger()))
+                .child(
+                    label()
+                        .text(message)
+                        .font_size(text_size(12.))
+                        .color(colors::danger()),
+                )
                 .into_element()
         }))
         .into_element()

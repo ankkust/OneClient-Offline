@@ -1,14 +1,15 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use oneclient_content::modpacks::{BlockedFile, ModpackSummary};
+use oneclient_content::modpacks::{BlockedFile, ModpackSummary, UnlistedMod};
 use oneclient_content::packages::ProviderId;
 use oneclient_core::BrowserPackageUpdate;
+use oneclient_core::UnpublishedFile;
 use oneclient_core::clusters::{FlaggedModpack, FlaggedPackMod};
 use oneclient_db::models::{ClusterId, OptionalModStatus};
 use oneclient_events::{
-    Answer, Choice, Event, GroupedProgressEvent, Level, Notification, ProgressEvent, TaskCategory,
-    TaskPhase,
+    Answer, Choice, Event, GroupedProgressEvent, Level, Notification, ProgressEvent, PromptRequest,
+    TaskCategory, TaskPhase,
 };
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -25,12 +26,14 @@ pub struct NotificationAction {
     pub kind: NotificationActionKind,
 }
 
+#[allow(clippy::enum_variant_names)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum NotificationActionKind {
     /// A list so a batch sync stays a single "View changes" action not one button per cluster
     OpenClusterUpdate(Vec<ClusterUpdateSummary>),
     /// Routed through the link confirm popup rather than opened straight away
     OpenUrl(String),
+    OpenChat(Option<i32>),
 }
 
 /// Carries core updates whole not a display projection the modal's Update button
@@ -86,6 +89,39 @@ pub struct ModpackConfirm {
     pub summary: ModpackSummary,
     pub import: Option<ModpackImportView>,
     pub flagged: Option<FlaggedModpack>,
+    pub unlisted: Vec<UnlistedMod>,
+    pub mods_unchecked: bool,
+    pub mods_unconfirmed: usize,
+    pub shared: Option<SharedPreview>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnpublishedImport {
+    pub instances: Vec<UnpublishedInstance>,
+    pub others: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnpublishedInstance {
+    pub name: String,
+    pub game: String,
+    pub mods: Vec<UnpublishedFile>,
+    pub unconfirmed: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SharedPreview {
+    pub code: String,
+    pub files: Vec<SharedPreviewFile>,
+    pub settings: usize,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SharedPreviewFile {
+    pub name: String,
+    pub source: &'static str,
+    pub verified: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -256,6 +292,45 @@ pub struct PendingPrompt {
     pub reply_tx: Option<oneshot::Sender<Option<Answer>>>,
 }
 
+/// The Java crate has no i18n, so its legacy macOS warning is recognised by
+/// choice id and rewritten here
+fn localize_legacy_macos_prompt(request: &mut PromptRequest) {
+    use oneclient_java::{
+        LEGACY_MACOS_CHOICE_DOWNGRADE, LEGACY_MACOS_CHOICE_KEEP, LEGACY_MACOS_MAX_MAJOR,
+    };
+
+    if !request
+        .choices
+        .iter()
+        .any(|c| c.id == LEGACY_MACOS_CHOICE_KEEP)
+    {
+        return;
+    }
+    let newest = LEGACY_MACOS_MAX_MAJOR;
+    let can_downgrade = request
+        .choices
+        .iter()
+        .any(|c| c.id == LEGACY_MACOS_CHOICE_DOWNGRADE);
+
+    request.title = t("oneclient.java.legacy_macos.title").to_string();
+    request.body = if can_downgrade {
+        tf(
+            "oneclient.java.legacy_macos.body_downgrade",
+            &[&(newest + 1), &newest],
+        )
+    } else {
+        tf("oneclient.java.legacy_macos.body", &[&(newest + 1)])
+    };
+    for choice in &mut request.choices {
+        if choice.id == LEGACY_MACOS_CHOICE_DOWNGRADE {
+            choice.label = tf("oneclient.java.legacy_macos.downgrade", &[&newest]);
+        } else if choice.id == LEGACY_MACOS_CHOICE_KEEP {
+            choice.label = t("oneclient.java.legacy_macos.keep").to_string();
+        }
+    }
+    request.dismiss = Some(t("oneclient.common.cancel").to_string());
+}
+
 #[derive(Clone, Debug)]
 pub struct PendingPromptView {
     pub title: String,
@@ -295,6 +370,7 @@ pub struct NotificationSnapshot {
     pub blocked_downloads: Option<BlockedDownloads>,
     pub open_cluster: Option<ClusterId>,
     pub modpack_confirm: Option<ModpackConfirm>,
+    pub unpublished_import: Option<UnpublishedImport>,
     pub active_toast_entry_ids: Vec<u64>,
 }
 
@@ -320,6 +396,7 @@ pub struct NotificationState {
     blocked_queue: VecDeque<BlockedDownloads>,
     open_cluster: Option<ClusterId>,
     modpack_confirm: Option<ModpackConfirm>,
+    unpublished_import: Option<UnpublishedImport>,
     /// Resumes the launch that opened the update modal
     /// Held here not by the launch task
     /// because every way the modal can end goes through this state
@@ -452,6 +529,7 @@ impl NotificationState {
             blocked_downloads: self.blocked_downloads.clone(),
             open_cluster: self.open_cluster,
             modpack_confirm: self.modpack_confirm.clone(),
+            unpublished_import: self.unpublished_import.clone(),
             active_toast_entry_ids: self.active_toasts.iter().map(|t| t.entry_id).collect(),
         }
     }
@@ -512,6 +590,24 @@ impl NotificationState {
 
     pub fn close_modpack_confirm(&mut self) {
         self.modpack_confirm = None;
+    }
+
+    pub fn open_unpublished_import(
+        &mut self,
+        mut instances: Vec<UnpublishedInstance>,
+        others: usize,
+    ) {
+        match &mut self.unpublished_import {
+            Some(open) => {
+                open.instances.append(&mut instances);
+                open.others += others;
+            }
+            None => self.unpublished_import = Some(UnpublishedImport { instances, others }),
+        }
+    }
+
+    pub fn close_unpublished_import(&mut self) {
+        self.unpublished_import = None;
     }
 
     pub fn request_open_cluster(&mut self, cluster_id: ClusterId) {
@@ -666,6 +762,7 @@ impl NotificationState {
                     },
                 );
             }
+            Event::Chat(_) => {}
 
             Event::Progress(ProgressEvent::Update { id, .. })
                 if id == oneclient_auth::MICROSOFT_LOGIN_PROGRESS => {}
@@ -692,7 +789,8 @@ impl NotificationState {
             }
             // Handled directly by the runtime loop they never become inbox entries
             Event::Signal(_) | Event::Game(_) => {}
-            Event::Notification(Notification::Prompt(request)) => {
+            Event::Notification(Notification::Prompt(mut request)) => {
+                localize_legacy_macos_prompt(&mut request);
                 let pending_prompt = Some(PendingPrompt {
                     title: request.title,
                     question: request.body,
@@ -731,6 +829,22 @@ impl NotificationState {
             .iter()
             .filter(|e| e.dismissable())
             .map(|e| e.id)
+            .collect();
+        for id in ids {
+            self.forget_entry(inbox, id);
+        }
+    }
+
+    pub fn clear_chat_notices(&mut self, inbox: &mut Vec<InboxEntry>) {
+        let ids: Vec<u64> = inbox
+            .iter()
+            .filter(|entry| {
+                entry
+                    .actions
+                    .iter()
+                    .any(|action| matches!(action.kind, NotificationActionKind::OpenChat(_)))
+            })
+            .map(|entry| entry.id)
             .collect();
         for id in ids {
             self.forget_entry(inbox, id);

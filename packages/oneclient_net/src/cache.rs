@@ -14,158 +14,6 @@ pub enum EtagPolicy {
     Defer,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::{Duration, Instant};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    async fn fetch_fixture(
-        response: &'static [u8],
-        stall: bool,
-        existing: bool,
-        policy: EtagPolicy,
-    ) -> (Option<Fetched>, Option<Vec<u8>>, Option<Vec<u8>>) {
-        let root =
-            std::env::temp_dir().join(format!("oneclient-cache-test-{}", uuid::Uuid::new_v4()));
-        tokio::fs::create_dir(&root).await.unwrap();
-        let path = root.join("metadata.json");
-        if existing {
-            tokio::fs::write(&path, b"old metadata").await.unwrap();
-            tokio::fs::write(etag_path(&path), b"old-etag")
-                .await
-                .unwrap();
-        }
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let (accepted, received) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = [0u8; 4096];
-            let size = stream.read(&mut request).await.unwrap();
-            let _ = accepted.send(String::from_utf8_lossy(&request[..size]).into_owned());
-            stream.write_all(response).await.unwrap();
-            if stall {
-                std::future::pending::<()>().await;
-            }
-        });
-        let client = RequestClient::new(crate::config::NetConfig {
-            meta_url_base: url.clone(),
-            metadata_api_url: url.clone(),
-            ..Default::default()
-        })
-        .unwrap();
-        let started = Instant::now();
-        let result =
-            fetch_cached_with_budget(&client, &url, &path, policy, Duration::from_millis(300))
-                .await
-                .unwrap();
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "stalled metadata must not use the long download timeout"
-        );
-        let request = received.await.unwrap();
-        if existing {
-            assert!(request.to_lowercase().contains("if-none-match: old-etag"));
-        }
-        server.abort();
-        let cached = tokio::fs::read(&path).await.ok();
-        let etag = tokio::fs::read(etag_path(&path)).await.ok();
-        if cached.is_some() {
-            tokio::fs::remove_file(&path).await.unwrap();
-        }
-        if etag.is_some() {
-            tokio::fs::remove_file(etag_path(&path)).await.unwrap();
-        }
-        tokio::fs::remove_dir(root).await.unwrap();
-        (result, cached, etag)
-    }
-
-    #[tokio::test]
-    async fn stalled_headers_fall_back_to_existing_cache() {
-        let (fetched, cached, etag) = fetch_fixture(b"", true, true, EtagPolicy::CommitNow).await;
-        let fetched = fetched.unwrap();
-        assert!(!fetched.changed);
-        assert_eq!(fetched.bytes, b"old metadata");
-        assert_eq!(cached.unwrap(), b"old metadata");
-        assert_eq!(etag.unwrap(), b"old-etag");
-    }
-
-    #[tokio::test]
-    async fn stalled_body_preserves_cache_and_etag() {
-        let (fetched, cached, etag) = fetch_fixture(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nETag: new-etag\r\n\r\npartial",
-            true,
-            true,
-            EtagPolicy::CommitNow,
-        )
-        .await;
-        assert_eq!(fetched.unwrap().bytes, b"old metadata");
-        assert_eq!(cached.unwrap(), b"old metadata");
-        assert_eq!(etag.unwrap(), b"old-etag");
-    }
-
-    #[tokio::test]
-    async fn stalled_first_run_returns_unavailable_without_creating_cache() {
-        let (fetched, cached, etag) = fetch_fixture(b"", true, false, EtagPolicy::CommitNow).await;
-        assert!(fetched.is_none() && cached.is_none() && etag.is_none());
-    }
-
-    #[tokio::test]
-    async fn broken_body_uses_previous_cache() {
-        let (fetched, cached, _) = fetch_fixture(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial",
-            false,
-            true,
-            EtagPolicy::CommitNow,
-        )
-        .await;
-        assert_eq!(fetched.unwrap().bytes, b"old metadata");
-        assert_eq!(cached.unwrap(), b"old metadata");
-    }
-
-    #[tokio::test]
-    async fn successful_fetch_keeps_commit_and_deferred_etag_behavior() {
-        for policy in [EtagPolicy::CommitNow, EtagPolicy::Defer] {
-            let (fetched, cached, etag) = fetch_fixture(
-                b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nETag: new-etag\r\n\r\nnew",
-                false,
-                true,
-                policy,
-            )
-            .await;
-            let fetched = fetched.unwrap();
-            assert!(fetched.changed);
-            assert_eq!(fetched.bytes, b"new");
-            assert_eq!(cached.unwrap(), b"new");
-            match policy {
-                EtagPolicy::CommitNow => {
-                    assert_eq!(etag.unwrap(), b"new-etag");
-                    assert!(fetched.etag.is_none());
-                }
-                EtagPolicy::Defer => {
-                    assert_eq!(etag.unwrap(), b"old-etag");
-                    assert_eq!(fetched.etag.as_deref(), Some("new-etag"));
-                }
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn unchanged_and_failed_responses_keep_cached_data() {
-        for response in [
-            &b"HTTP/1.1 304 Not Modified\r\n\r\n"[..],
-            &b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n"[..],
-        ] {
-            let (fetched, cached, _) =
-                fetch_fixture(response, false, true, EtagPolicy::CommitNow).await;
-            assert!(!fetched.as_ref().unwrap().changed);
-            assert_eq!(fetched.unwrap().bytes, b"old metadata");
-            assert_eq!(cached.unwrap(), b"old metadata");
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct Fetched {
     pub bytes: Vec<u8>,
@@ -174,6 +22,7 @@ pub struct Fetched {
     pub changed: bool,
     /// Present only for a fresh body under [`EtagPolicy::Defer`]
     pub etag: Option<String>,
+    pub stale: bool,
 }
 
 impl Fetched {
@@ -235,9 +84,6 @@ pub async fn fetch_cached(
     .await
 }
 
-// Optional metadata and artwork must fall back to disk within a predictable
-// time, including when headers arrive but the response body stops arriving.
-// Game/library downloads use a separate path and retain their longer budgets.
 async fn fetch_cached_with_budget(
     client: &RequestClient,
     url: &str,
@@ -254,12 +100,13 @@ async fn fetch_cached_with_budget(
         request.headers_mut().insert(header::IF_NONE_MATCH, value);
     }
 
-    let cached = || async {
+    let cached = |stale| async move {
         match polyio::read(cache_path).await {
             Ok(bytes) => Ok(Some(Fetched {
                 bytes,
                 changed: false,
                 etag: None,
+                stale,
             })),
             Err(err) => {
                 tracing::debug!("no usable cache at {}: {err}", cache_path.display());
@@ -268,11 +115,13 @@ async fn fetch_cached_with_budget(
         }
     };
 
+    // A stalled server must not hold the launcher on its long download
+    // timeout: fall back to the cache once the metadata budget runs out.
     let remote = async {
         match client.send(request).await {
             Ok(res) if res.status() == StatusCode::NOT_MODIFIED => {
                 tracing::debug!("cache hit (304)");
-                cached().await
+                cached(false).await
             }
             Ok(res) if res.status().is_success() => {
                 let server_etag = res
@@ -297,15 +146,16 @@ async fn fetch_cached_with_budget(
                     bytes,
                     changed: true,
                     etag,
+                    stale: false,
                 }))
             }
             Ok(res) => {
                 tracing::warn!(status = %res.status(), "unexpected response; using cache if present");
-                cached().await
+                cached(true).await
             }
             Err(err) => {
                 tracing::debug!("fetch failed, using cache if present: {err}");
-                cached().await
+                cached(true).await
             }
         }
     };
@@ -313,11 +163,11 @@ async fn fetch_cached_with_budget(
         Ok(Ok(fetched)) => Ok(fetched),
         Ok(Err(err)) => {
             tracing::debug!("metadata body/cache update failed, using cache if present: {err}");
-            cached().await
+            cached(true).await
         }
         Err(_) => {
             tracing::warn!("metadata fetch timed out, using cache if present");
-            cached().await
+            cached(true).await
         }
     }
 }

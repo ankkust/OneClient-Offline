@@ -109,10 +109,24 @@ impl ImageCacheStore {
             return Ok(bytes);
         }
 
+        let source = Self::source_path(url)?;
+
         // icon unpacked for a jar is already on disk
         let raw = match paths::local_image_path(url) {
             Some(source) => Bytes::from(polyio::read(&source).await?),
-            None => download(net, url).await?,
+            None => match polyio::read(&source).await {
+                Ok(original) => Bytes::from(original),
+                Err(_) => {
+                    let original = download(net, url).await?;
+                    if let Some(parent) = source.parent() {
+                        polyio::create_dir_all(parent).await?;
+                    }
+                    if let Err(err) = polyio::write_atomic(&source, &original).await {
+                        tracing::warn!("failed to persist original image for {url}: {err}");
+                    }
+                    original
+                }
+            },
         };
         let bytes = downscale_if_oversized(raw, max_edge).await;
 
@@ -279,8 +293,8 @@ async fn downscale_if_oversized(bytes: Bytes, max_edge: u32) -> Bytes {
 
 /// Icons come out of user supplied jars so the decoder gets a ceiling rather
 /// than whatever the file's header claims
-const MAX_DECODE_EDGE: u32 = 8192;
-const MAX_DECODE_ALLOC: u64 = 128 * 1024 * 1024;
+pub const MAX_DECODE_EDGE: u32 = 8192;
+pub const MAX_DECODE_ALLOC: u64 = 128 * 1024 * 1024;
 
 fn decode_limited(bytes: &[u8]) -> Option<image::DynamicImage> {
     let mut limits = image::Limits::default();

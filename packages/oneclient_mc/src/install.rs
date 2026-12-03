@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use futures_util::{StreamExt, stream};
 use interfrost::api::minecraft::{
@@ -60,7 +60,69 @@ impl DownloadPlan {
 
 #[must_use]
 pub fn uses_legacy_assets(assets: &str) -> bool {
-    matches!(assets, "legacy" | "pre-1.6")
+    matches!(assets, "legacy" | PRE_1_6_ASSETS)
+}
+
+pub(crate) const PRE_1_6_ASSETS: &str = "pre-1.6";
+
+#[tracing::instrument(skip(version), fields(version_id = %version.id), level = "debug")]
+pub async fn copy_legacy_resources(version: &VersionInfo, game_dir: &Path) -> McResult<usize> {
+    if version.assets != PRE_1_6_ASSETS {
+        return Ok(0);
+    }
+
+    let index_path = paths::assets_index_dir()?.join(format!("{}.json", version.asset_index.id));
+    let index: AssetsIndex = polyio::read_json(&index_path).await?;
+    copy_resources(
+        index,
+        paths::legacy_assets_dir()?,
+        game_dir.join("resources"),
+    )
+    .await
+}
+
+async fn copy_resources(index: AssetsIndex, store: PathBuf, resources: PathBuf) -> McResult<usize> {
+    let missing = tokio::task::spawn_blocking(move || {
+        index
+            .objects
+            .into_iter()
+            .filter_map(|(name, asset)| {
+                let size = u64::from(asset.size);
+                let dest = asset_object_path(&resources, &name, &asset.hash, true);
+                if matches_expected_size(&dest, size) {
+                    return None;
+                }
+                let src = asset_object_path(&store, &name, &asset.hash, true);
+                if !matches_expected_size(&src, size) {
+                    tracing::warn!(path = %src.display(), "legacy resource is missing or belongs to another index");
+                    return None;
+                }
+                Some((src, dest))
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(std::io::Error::other)?;
+
+    let mut copied = 0;
+    for (src, dest) in &missing {
+        match copy_resource(src, dest).await {
+            Ok(()) => copied += 1,
+            Err(err) => {
+                tracing::warn!(path = %dest.display(), error = %err, "failed to copy a legacy resource");
+            }
+        }
+    }
+
+    Ok(copied)
+}
+
+async fn copy_resource(src: &Path, dest: &Path) -> McResult<()> {
+    if let Some(parent) = dest.parent() {
+        polyio::create_dir_all(parent).await?;
+    }
+    polyio::copy(src, dest).await?;
+    Ok(())
 }
 
 fn asset_object_path(dir: &Path, name: &str, hash: &str, legacy: bool) -> PathBuf {
@@ -105,6 +167,59 @@ fn native_download<'a>(lib: &'a Library, java_arch: &str) -> Option<&'a LibraryD
     })?;
 
     classifiers.get(&os_key.replace("${arch}", oneclient_common::constants::ARCH_WIDTH))
+}
+
+/// Arch segment of an explicit `natives-<os>[-<arch>]` Maven classifier built
+/// for the host OS. No suffix means x64
+fn classifier_arch(lib: &Library) -> Option<&str> {
+    let rest = natives_classifier(lib)?.strip_prefix("natives-")?;
+    let (os, arch) = rest.split_once('-').unwrap_or((rest, "x64"));
+    let host = oneclient_common::constants::TARGET_OS;
+    if os != host && !(host == "osx" && os == "macos") {
+        return None;
+    }
+    Some(if arch == "aarch_64" { "arm64" } else { arch })
+}
+
+#[must_use]
+pub fn natives_cover(libraries: &[Library], java_arch: &str, emulated_arch: &str) -> bool {
+    let (wanted, emulated) = (arch_segment(java_arch), arch_segment(emulated_arch));
+    libraries.iter().all(|lib| {
+        let family = natives_family(lib);
+        if OPTIONAL_NATIVES.contains(&family.as_str()) {
+            return true;
+        }
+        let legacy_ok = !has_active_native(lib, emulated_arch)
+            || if rules_allow(lib, java_arch) {
+                native_download(lib, java_arch).is_some()
+            } else {
+                libraries.iter().any(|other| {
+                    natives_family(other) == family && has_active_native(other, java_arch)
+                })
+            };
+        let classifier_ok = classifier_arch(lib) != Some(emulated)
+            || libraries.iter().any(|other| {
+                natives_family(other) == family && classifier_arch(other) == Some(wanted)
+            });
+        legacy_ok && classifier_ok
+    })
+}
+
+const OPTIONAL_NATIVES: &[&str] = &[
+    "com.mojang:jtracy",
+    "net.java.jinput:jinput-platform",
+    "tv.twitch:twitch-platform",
+    "tv.twitch:twitch-external-platform",
+];
+
+fn has_active_native(lib: &Library, java_arch: &str) -> bool {
+    native_download(lib, java_arch).is_some() && rules_allow(lib, java_arch)
+}
+
+fn rules_allow(lib: &Library, java_arch: &str) -> bool {
+    lib.rules
+        .as_ref()
+        .is_none_or(|rules| validate_rules(rules, java_arch, false))
 }
 
 fn native_download_size(lib: &Library, java_arch: &str) -> u64 {
@@ -790,9 +905,11 @@ pub async fn download_version_info(
     };
 
     if let Some(cached) = cached {
-        if loader.is_some()
-            && oneclient_net::status::current().online
-            && VERSION_INFO_REFRESHED.lock().unwrap().insert(path.clone())
+        if oneclient_net::status::current().online
+            && VERSION_INFO_REFRESHED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(path.clone())
         {
             let ctx = ctx.clone();
             let version = version.clone();
@@ -826,9 +943,10 @@ pub async fn download_version_info(
 
     let info = fetch_version_info(ctx, progress, version, loader, &version_id).await?;
     polyio::write_json_atomic(&path, &info).await?;
-    if loader.is_some() {
-        VERSION_INFO_REFRESHED.lock().unwrap().insert(path);
-    }
+    VERSION_INFO_REFRESHED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(path);
     Ok(info)
 }
 
@@ -1715,6 +1833,142 @@ fn version_info_file_name(stem: &str, format_version: usize) -> String {
 mod tests {
     use super::*;
 
+    fn native_lib(keys: &[&str]) -> Library {
+        let natives: serde_json::Map<_, _> = keys
+            .iter()
+            .map(|key| ((*key).to_string(), format!("natives-{key}").into()))
+            .collect();
+        let classifiers: serde_json::Map<_, _> = keys
+            .iter()
+            .map(|key| {
+                (
+                    format!("natives-{key}"),
+                    serde_json::json!({ "sha1": "", "size": 1, "url": "" }),
+                )
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "name": "org.lwjgl.lwjgl:lwjgl-platform:2.9.4",
+            "natives": natives,
+            "downloads": { "classifiers": classifiers },
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn natives_cover_needs_a_build_for_the_native_arch() {
+        let x64_only = native_lib(&["windows", "osx", "linux"]);
+        let both = native_lib(&[
+            "windows",
+            "windows-arm64",
+            "osx",
+            "osx-arm64",
+            "linux",
+            "linux-arm64",
+        ]);
+        let plain: Library =
+            serde_json::from_value(serde_json::json!({ "name": "com.google:gson:2.8" })).unwrap();
+
+        assert!(!natives_cover(
+            std::slice::from_ref(&x64_only),
+            "aarch64",
+            "amd64"
+        ));
+        assert!(natives_cover(
+            &[both.clone(), plain.clone()],
+            "aarch64",
+            "amd64"
+        ));
+        assert!(!natives_cover(
+            &[both, x64_only.clone()],
+            "aarch64",
+            "amd64"
+        ));
+        assert!(natives_cover(&[x64_only], "amd64", "amd64"));
+        assert!(natives_cover(&[plain], "aarch64", "amd64"));
+    }
+
+    #[test]
+    fn natives_cover_ignores_optional_natives() {
+        for name in OPTIONAL_NATIVES {
+            let mut lib = native_lib(&["windows", "osx", "linux"]);
+            lib.name = format!("{name}:1.0");
+            assert!(natives_cover(&[lib], "aarch64", "amd64"));
+        }
+    }
+
+    #[test]
+    fn natives_cover_follows_a_rule_swapped_library() {
+        let arm = format!("{}-arm64", oneclient_common::constants::TARGET_OS);
+        let rule = |action: &str| {
+            serde_json::from_value(serde_json::json!([{ "action": action, "os": { "name": arm } }]))
+                .unwrap()
+        };
+        let mut x64 = native_lib(&["windows", "osx", "linux"]);
+        x64.rules = Some(rule("disallow"));
+        let mut arm64 = native_lib(&["windows-arm64", "osx-arm64", "linux-arm64"]);
+        arm64.name = "org.lwjgl.lwjgl:lwjgl-platform:2.9.4+legacyfabric.18".into();
+        arm64.rules = Some(rule("allow"));
+
+        assert!(!natives_cover(
+            std::slice::from_ref(&x64),
+            "aarch64",
+            "amd64"
+        ));
+        assert!(natives_cover(
+            &[x64.clone(), arm64.clone()],
+            "aarch64",
+            "amd64"
+        ));
+        assert!(natives_cover(
+            &[x64.clone(), arm64.clone()],
+            "amd64",
+            "amd64"
+        ));
+
+        arm64.rules = Some(rule("disallow"));
+        assert!(!natives_cover(&[x64, arm64], "aarch64", "amd64"));
+    }
+
+    #[test]
+    fn natives_cover_reads_explicit_classifiers() {
+        let host = match oneclient_common::constants::TARGET_OS {
+            "osx" => "macos",
+            os => os,
+        };
+        let lib = |classifier: String| -> Library {
+            serde_json::from_value(serde_json::json!({
+                "name": format!("org.lwjgl:lwjgl:3.3.3:{classifier}")
+            }))
+            .unwrap()
+        };
+        let x64 = lib(format!("natives-{host}"));
+        let arm64 = lib(format!("natives-{host}-arm64"));
+        let other_os_arm64 = lib(String::from("natives-solaris-arm64"));
+
+        assert!(!natives_cover(
+            std::slice::from_ref(&x64),
+            "aarch64",
+            "amd64"
+        ));
+        assert!(!natives_cover(
+            &[x64.clone(), other_os_arm64],
+            "aarch64",
+            "amd64"
+        ));
+        let jtracy: Library = serde_json::from_value(serde_json::json!({
+            "name": format!("com.mojang:jtracy:1.14.38:natives-{host}")
+        }))
+        .unwrap();
+        assert!(natives_cover(
+            &[x64.clone(), arm64.clone(), jtracy],
+            "aarch64",
+            "amd64"
+        ));
+        assert!(natives_cover(&[x64.clone(), arm64], "aarch64", "amd64"));
+        assert!(natives_cover(&[x64], "amd64", "amd64"));
+    }
+
     #[test]
     fn a_format_bump_moves_the_cached_version_info() {
         assert_eq!(version_info_file_name("1.8.9", 0), "1.8.9.json");
@@ -2086,6 +2340,87 @@ mod tests {
         // Maven-coordinate libraries carry no artifact metadata
         assert!(matches_expected_size(&file, 0));
         assert!(!matches_expected_size(&dir.join("nope.bin"), 0));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pre_1_6_sounds_land_in_the_game_resources_folder() {
+        let dir = scratch("legacy-resources");
+        let store = dir.join("store");
+        let game = dir.join("game");
+        std::fs::create_dir_all(store.join("newsound").join("step")).unwrap();
+        std::fs::write(
+            store.join("newsound").join("step").join("grass1.ogg"),
+            b"ogg",
+        )
+        .unwrap();
+        let index = || AssetsIndex {
+            objects: [(
+                "newsound/step/grass1.ogg".to_string(),
+                Asset {
+                    hash: "0".repeat(40),
+                    size: 3,
+                },
+            )]
+            .into(),
+        };
+        let copied = game
+            .join("resources")
+            .join("newsound")
+            .join("step")
+            .join("grass1.ogg");
+
+        assert_eq!(
+            copy_resources(index(), store.clone(), game.join("resources"))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(std::fs::read(&copied).unwrap(), b"ogg");
+        assert!(
+            !std::fs::symlink_metadata(&copied)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        assert_eq!(
+            copy_resources(index(), store.clone(), game.join("resources"))
+                .await
+                .unwrap(),
+            0,
+            "a second launch leaves the copied files alone"
+        );
+
+        std::fs::write(&copied, b"x").unwrap();
+        assert_eq!(
+            copy_resources(index(), store.clone(), game.join("resources"))
+                .await
+                .unwrap(),
+            1,
+            "a file of the wrong size is replaced"
+        );
+        assert_eq!(std::fs::read(&copied).unwrap(), b"ogg");
+
+        let missing = AssetsIndex {
+            objects: [(
+                "newsound/step/gone.ogg".to_string(),
+                Asset {
+                    hash: "1".repeat(40),
+                    size: 3,
+                },
+            )]
+            .into(),
+        };
+        assert_eq!(
+            copy_resources(missing, store, game.join("resources"))
+                .await
+                .unwrap(),
+            0,
+            "an object missing from the store is skipped"
+        );
+        assert!(std::fs::symlink_metadata(game.join("resources/newsound/step/gone.ogg")).is_err());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -6,19 +6,20 @@ use freya::query::UseQuery;
 use oneclient_common::search::SearchQuery;
 use oneclient_core::{LogFileInfo, LogKind, LogLevel, LogTrim};
 
-use crate::components::upload_mclogs::{UploadToMclogs, use_mclogs_feedback};
+use crate::components::upload_mclogs::UploadToMclogs;
 use crate::components::{
-    Button, Icon, IconType, LogViewer, OverlayPopup, ScrollArea, Segment, SegmentedControl,
-    TextInput, open_folder_button,
+    Button, Icon, IconType, LogViewer, OVERLAY_BASE_LEVEL, OverlayPopup, ScrollArea, Segment,
+    SegmentedControl, TextInput, open_folder_button,
 };
 use crate::hooks::{
     ClusterLogsQuery, LogAction, UploadLogKeys, UseLogAction, UseUploadLog,
-    invalidate_logs_queries, try_cluster_logs, try_log_content, use_cluster_logs, use_log_action,
-    use_log_content, use_overlay_claim_when, use_upload_log,
+    invalidate_logs_queries, try_cluster_logs, try_log_content, use_cluster_logs, use_dispatch,
+    use_game_snapshot, use_log_action, use_log_content, use_overlay_claim_when, use_upload_log,
 };
 use crate::i18n::{t, tf};
+use crate::launcher::off_ui;
 use crate::layout::cluster_content;
-use crate::theme::colors;
+use crate::theme::{colors, rounded, text_size};
 use crate::ui;
 use crate::utils::format_size;
 
@@ -124,15 +125,17 @@ impl Component for ClusterLogs {
         let logs_query = use_cluster_logs(cluster_id);
         let upload = use_upload_log();
         let action = use_log_action();
-        let search = use_state(String::new);
-        let level = use_state(|| LevelFilter::All);
-        let confirm = use_state(|| None::<Confirm>);
+        let mut search = use_state(String::new);
+        let mut level = use_state(|| LevelFilter::All);
+        let mut confirm = use_state(|| None::<Confirm>);
         let mut category = use_state(|| Category::Logs);
         let mut selected = use_state(PathBuf::new);
         let search_id = use_a11y();
         let open_game_output = use_hook(try_consume_root_context::<OpenGameOutput>);
-
-        use_mclogs_feedback(upload);
+        let dispatch = use_dispatch();
+        let mut dumping = use_state(|| false);
+        let running = use_game_snapshot().is_running(cluster_id);
+        let current_cluster = use_reactive(&cluster_id);
 
         // Reads `category` too so switching the picker re-picks a file instead of keeping a stale selection
         use_side_effect(move || {
@@ -170,7 +173,8 @@ impl Component for ClusterLogs {
             if !valid {
                 let pick = files
                     .iter()
-                    .find(|f| f.name == "latest.log")
+                    .find(|f| matches!(f.kind, LogKind::Game { .. }))
+                    .or_else(|| files.iter().find(|f| f.name == "latest.log"))
                     .or_else(|| files.first());
 
                 if let Some(file) = pick {
@@ -202,6 +206,51 @@ impl Component for ClusterLogs {
         let selected_info = files.iter().find(|f| f.path == selected_path).cloned();
         let upload_path = selected_info.as_ref().map(|info| info.path.clone());
 
+        let dump_button = running.then(|| {
+            Button::new()
+                .secondary()
+                .enabled(!dumping())
+                .tooltip(t("oneclient.cluster.logs.thread_dump.tooltip"))
+                .on_press(move |_| {
+                    let dispatch = dispatch.clone();
+                    dumping.set(true);
+                    spawn(async move {
+                        let result = off_ui(async move {
+                            let state = crate::launcher::state()?;
+                            let path =
+                                oneclient_core::game::thread_dump(&state, cluster_id).await?;
+                            let too_long = oneclient_core::log_exceeds_upload_limit(&path)
+                                .await
+                                .unwrap_or_default();
+                            Ok::<_, oneclient_core::LauncherError>((path, too_long))
+                        })
+                        .await;
+                        dumping.set(false);
+                        match result {
+                            Ok(_) if *current_cluster.peek() != cluster_id => {}
+                            Ok((path, too_long)) => {
+                                invalidate_logs_queries().await;
+                                category.set(Category::Logs);
+                                selected.set(path);
+                                confirm.set(Some(if too_long {
+                                    Confirm::UploadTooLong
+                                } else {
+                                    Confirm::Upload
+                                }));
+                            }
+                            Err(err) => dispatch
+                                .notify(t("oneclient.cluster.logs.thread_dump.failed"))
+                                .body(err.to_string())
+                                .error()
+                                .send(),
+                        }
+                    });
+                })
+                .child(Icon::new(IconType::Terminal).size(15.))
+                .text(t("oneclient.cluster.logs.thread_dump"))
+                .into_element()
+        });
+
         let lines = try_log_content(&content_query).unwrap_or_default();
         let viewer_lines: Arc<Vec<Arc<str>>> = Arc::new(
             lines
@@ -209,6 +258,15 @@ impl Component for ClusterLogs {
                 .map(|line| Arc::<str>::from(line.text.as_str()))
                 .collect(),
         );
+        let viewer_numbers: Arc<Vec<usize>> =
+            Arc::new(lines.iter().map(|line| line.number).collect());
+        let filtered = !search.read().trim().is_empty() || *level.read() != LevelFilter::All;
+        let on_jump = filtered.then(|| {
+            EventHandler::from(move |()| {
+                search.set(String::new());
+                level.set(LevelFilter::All);
+            })
+        });
 
         let body = rect()
             .vertical()
@@ -222,16 +280,20 @@ impl Component for ClusterLogs {
                 selected,
                 confirm,
                 category,
+                dump_button,
             ))
             .child(rect().width(Size::fill()).height(Size::flex(1.0)).child(
-                LogViewer::new("", viewer_lines).header(viewer_header(
-                    search,
-                    level,
-                    confirm,
-                    has_log,
-                    upload_path,
-                    search_id,
-                )),
+                LogViewer::new("", viewer_lines)
+                    .numbers(viewer_numbers)
+                    .on_jump(on_jump)
+                    .header(viewer_header(
+                        search,
+                        level,
+                        confirm,
+                        has_log,
+                        upload_path,
+                        search_id,
+                    )),
             ));
 
         cluster_content()
@@ -258,6 +320,7 @@ fn top_bar(
     selected: State<PathBuf>,
     mut confirm: State<Option<Confirm>>,
     category: State<Category>,
+    dump_button: Option<Element>,
 ) -> impl IntoElement {
     let has_log = !files.is_empty();
     let selected_path = selected_info.as_ref().map(|i| i.path.clone());
@@ -306,12 +369,13 @@ fn top_bar(
         .child(
             label()
                 .text(size_text)
-                .font_size(11.)
+                .font_size(text_size(11.))
                 .max_lines(1)
                 .color(colors::fg_secondary()),
         )
         .child(rect().width(Size::flex(1.0)))
         .maybe_child(folder.map(open_folder_button))
+        .maybe_child(dump_button)
         .child(
             Button::new()
                 .secondary()
@@ -342,18 +406,44 @@ pub fn viewer_header(
     upload_path: Option<PathBuf>,
     search_id: AccessibilityId,
 ) -> impl IntoElement {
-    let on_key_down = move |e: Event<KeyboardEventData>| {
-        let find = matches!(&e.key, Key::Character(c) if c.as_str().eq_ignore_ascii_case("f"))
-            && e.modifiers.contains(Modifiers::ctrl_or_meta());
-        if find && has_log {
-            e.prevent_default();
-            search_id.request_focus();
-        }
-    };
+    rect()
+        .vertical()
+        .width(Size::fill())
+        .child(
+            rect()
+                .width(Size::fill())
+                .padding(Gaps::new_symmetric(10., 14.))
+                .child(viewer_controls(
+                    search,
+                    level,
+                    confirm,
+                    has_log,
+                    upload_path,
+                    search_id,
+                )),
+        )
+        .child(
+            rect()
+                .width(Size::fill())
+                .height(Size::px(1.))
+                .background(colors::component_border()),
+        )
+        .into_element()
+}
 
+pub fn viewer_controls(
+    search: State<String>,
+    level: State<LevelFilter>,
+    confirm: State<Option<Confirm>>,
+    has_log: bool,
+    upload_path: Option<PathBuf>,
+    search_id: AccessibilityId,
+) -> impl IntoElement {
     let search_input = {
         let base = TextInput::new(search)
+            .clearable()
             .a11y_id(search_id)
+            .search()
             .enabled(has_log)
             .leading(
                 Icon::new(IconType::SearchMd)
@@ -368,14 +458,12 @@ pub fn viewer_header(
         }
     };
 
-    let row = rect()
+    rect()
         .horizontal()
         .width(Size::fill())
         .cross_align(Alignment::Center)
         .content(Content::Flex)
         .spacing(10.)
-        .padding(Gaps::new_symmetric(10., 14.))
-        .on_global_key_down(on_key_down)
         .child(rect().width(Size::flex(1.0)).child(search_input))
         .child(
             SegmentedControl::new(level)
@@ -394,18 +482,7 @@ pub fn viewer_header(
                 )
                 .into_element(),
         )
-        .child(UploadToMclogs::new(upload_path, confirm));
-
-    rect()
-        .vertical()
-        .width(Size::fill())
-        .child(row)
-        .child(
-            rect()
-                .width(Size::fill())
-                .height(Size::px(1.))
-                .background(colors::component_border()),
-        )
+        .child(UploadToMclogs::new(upload_path, confirm))
         .into_element()
 }
 
@@ -474,7 +551,7 @@ impl Component for LogPicker {
                     .content(Content::Flex)
                     .spacing(8.)
                     .padding(Gaps::new_symmetric(0., 12.))
-                    .corner_radius(CornerRadius::new_all(9.))
+                    .corner_radius(rounded(9.))
                     .background(colors::component_bg())
                     .a11y_id(a11y_id)
                     .a11y_focusable(true)
@@ -496,8 +573,9 @@ impl Component for LogPicker {
                         rect().width(Size::flex(1.0)).child(
                             label()
                                 .text(label_text)
-                                .font_size(13.)
+                                .font_size(text_size(13.))
                                 .max_lines(1)
+                                .text_overflow(TextOverflow::Ellipsis)
                                 .color(colors::fg_primary()),
                         ),
                     )
@@ -530,7 +608,7 @@ impl Component for LogPicker {
                             .vertical()
                             .spacing(4.)
                             .padding(6.)
-                            .corner_radius(CornerRadius::new_all(10.))
+                            .corner_radius(rounded(10.))
                             .border(ui::border_all_color(1., colors::component_border()))
                             .background(colors::page_elevated())
                             .overflow(Overflow::Clip)
@@ -546,6 +624,8 @@ impl Component for LogPicker {
                             )
                             .child(
                                 TextInput::new(filter)
+                                    .search()
+                                    .clearable()
                                     .auto_focus(true)
                                     .placeholder(t("oneclient.cluster.logs.picker.search"))
                                     .leading(
@@ -562,7 +642,7 @@ impl Component for LogPicker {
                                     } else {
                                         t("oneclient.cluster.logs.picker.no_matches")
                                     })
-                                    .font_size(12.)
+                                    .font_size(text_size(12.))
                                     .width(Size::fill())
                                     .text_align(TextAlign::Center)
                                     .padding(Gaps::new_symmetric(12., 0.))
@@ -606,7 +686,7 @@ impl Component for PickerRow {
             .content(Content::Flex)
             .spacing(8.)
             .padding(Gaps::new_symmetric(6., 8.))
-            .corner_radius(CornerRadius::new_all(7.))
+            .corner_radius(rounded(7.))
             .a11y_id(a11y_id)
             .a11y_focusable(true)
             .a11y_role(AccessibilityRole::Button)
@@ -627,7 +707,7 @@ impl Component for PickerRow {
                     .child(
                         label()
                             .text(file.name.clone())
-                            .font_size(13.)
+                            .font_size(text_size(13.))
                             .max_lines(1)
                             .color(colors::fg_primary()),
                     )
@@ -638,7 +718,7 @@ impl Component for PickerRow {
                                 kind_badge(file.kind),
                                 format_size(file.size_bytes)
                             ))
-                            .font_size(10.)
+                            .font_size(text_size(10.))
                             .color(colors::fg_secondary()),
                     ),
             )
@@ -730,6 +810,7 @@ pub fn confirm_overlay(
     };
 
     OverlayPopup::new()
+        .overlay_level(OVERLAY_BASE_LEVEL + 3)
         .on_close(move |_| confirm.set(None))
         .child(
             rect()
@@ -743,7 +824,7 @@ pub fn confirm_overlay(
                         .max_width(Size::window_percent(90.))
                         .spacing(14.)
                         .padding(Gaps::new_all(20.))
-                        .corner_radius(CornerRadius::new_all(14.))
+                        .corner_radius(rounded(14.))
                         .background(colors::card())
                         .border(ui::border_all_color(1., colors::component_border()))
                         .child(
@@ -761,7 +842,7 @@ pub fn confirm_overlay(
                                 .child(
                                     label()
                                         .text(title)
-                                        .font_size(16.)
+                                        .font_size(text_size(16.))
                                         .font_weight(FontWeight::SEMI_BOLD)
                                         .color(colors::fg_primary()),
                                 ),
@@ -769,7 +850,7 @@ pub fn confirm_overlay(
                         .child(
                             label()
                                 .text(body)
-                                .font_size(12.)
+                                .font_size(text_size(12.))
                                 .max_lines(6)
                                 .width(Size::fill())
                                 .color(colors::fg_secondary()),

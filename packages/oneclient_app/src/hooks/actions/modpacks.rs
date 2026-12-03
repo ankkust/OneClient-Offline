@@ -2,17 +2,17 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use freya::prelude::spawn_forever;
+use freya::prelude::spawn_global;
 use oneclient_content::modpacks::{
     BlockedFile, MODPACK_BUNDLE_NAME, ModpackInstallReport, find_blocked_downloads,
     import_blocked_files,
 };
 use oneclient_content::packages::ResolvedAlternative;
 use oneclient_core::clusters::{
-    ExistingPack, LoaderPlan, ModpackCluster, ModpackSource, PreparedImport, PreparedModpack,
-    create_modpack_instance,
-    import_modpack_into_cluster, install_modpack_instance, prepare_modpack, prepare_modpack_import,
-    remove_imported_modpack, repair_modpack_cluster, update_modpack_cluster,
+    ExistingPack, LoaderPlan, ModpackCluster, ModpackSource, PackChoices, PreparedImport,
+    PreparedModpack, create_modpack_instance, import_modpack_into_cluster,
+    install_modpack_instance, prepare_modpack, prepare_modpack_import, remove_imported_modpack,
+    repair_modpack_cluster, update_modpack_cluster,
 };
 use oneclient_db::models::ClusterId;
 use oneclient_events::GroupedProgressSession;
@@ -24,8 +24,7 @@ use crate::notifications::{
     BlockedDownloads, ExistingPackView, FlaggedChoice, ModpackConfirm, ModpackImportView,
 };
 use crate::state::AppChannel;
-
-const MAX_LISTED: usize = 3;
+use crate::utils::{count_label, listed};
 
 enum JobSlot {
     Idle,
@@ -37,10 +36,23 @@ enum JobSlot {
 
 static JOB: Mutex<JobSlot> = Mutex::new(JobSlot::Idle);
 
-static WAITING: Mutex<VecDeque<ModpackSource>> = Mutex::new(VecDeque::new());
+static WAITING: Mutex<VecDeque<(ModpackSource, PackChoices)>> = Mutex::new(VecDeque::new());
 
-fn waiting() -> MutexGuard<'static, VecDeque<ModpackSource>> {
+fn waiting() -> MutexGuard<'static, VecDeque<(ModpackSource, PackChoices)>> {
     WAITING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+static REVIEWED: Mutex<Option<PreparedModpack>> = Mutex::new(None);
+
+pub fn remember_reviewed_pack(prepared: PreparedModpack) {
+    *REVIEWED.lock().unwrap_or_else(PoisonError::into_inner) = Some(prepared);
+}
+
+fn take_reviewed_pack(source: &ModpackSource) -> Option<PreparedModpack> {
+    REVIEWED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take_if(|prepared| prepared.source == *source)
 }
 
 fn with_slot<R>(change: impl FnOnce(&mut JobSlot) -> R) -> R {
@@ -66,47 +78,47 @@ pub fn modpack_job_running(cluster_id: ClusterId) -> bool {
     busy_cluster() == Some(cluster_id)
 }
 
-pub(super) async fn modpack_job_in_shared_dir(cluster_id: ClusterId) -> bool {
+pub(crate) async fn modpack_job_in_shared_dir(cluster_id: ClusterId) -> bool {
     let Some(busy) = busy_cluster().filter(|id| *id != cluster_id) else {
         return false;
     };
     let Ok(state) = launcher::state() else {
         return false;
     };
-    let shares = |id| {
-        let state = state.clone();
-        async move {
-            state
-                .clusters
-                .get(id)
-                .await
-                .is_ok_and(|cluster| !cluster.uses_dedicated_dir())
-        }
-    };
-    shares(cluster_id).await && shares(busy).await
+    match (
+        state.clusters.get(cluster_id).await,
+        state.clusters.get(busy).await,
+    ) {
+        (Ok(cluster), Ok(busy)) => cluster.shares_dir_with(&busy),
+        _ => false,
+    }
 }
 
 fn take_prepared() -> Option<PreparedModpack> {
-    with_slot(|slot| match std::mem::replace(slot, JobSlot::Preparing(None)) {
-        JobSlot::AwaitingConfirm(prepared) => Some(*prepared),
-        other => {
-            *slot = other;
-            None
-        }
-    })
+    with_slot(
+        |slot| match std::mem::replace(slot, JobSlot::Preparing(None)) {
+            JobSlot::AwaitingConfirm(prepared) => Some(*prepared),
+            other => {
+                *slot = other;
+                None
+            }
+        },
+    )
 }
 
 fn take_prepared_import() -> Option<PreparedImport> {
-    with_slot(|slot| match std::mem::replace(slot, JobSlot::Preparing(None)) {
-        JobSlot::AwaitingImport(prepared) => {
-            *slot = JobSlot::Preparing(Some(prepared.cluster_id));
-            Some(*prepared)
-        }
-        other => {
-            *slot = other;
-            None
-        }
-    })
+    with_slot(
+        |slot| match std::mem::replace(slot, JobSlot::Preparing(None)) {
+            JobSlot::AwaitingImport(prepared) => {
+                *slot = JobSlot::Preparing(Some(prepared.cluster_id));
+                Some(*prepared)
+            }
+            other => {
+                *slot = other;
+                None
+            }
+        },
+    )
 }
 
 enum ModpackJob {
@@ -206,8 +218,19 @@ fn confirm_view(prepared: &PreparedModpack) -> ModpackConfirm {
         None => (manifest.name.clone(), manifest.version.clone()),
     };
 
+    let mut notices = prepared.notices().to_vec();
+    if let Some(shared) = &prepared.share
+        && !shared.share.settings.is_empty()
+    {
+        notices.push(count_label(
+            shared.share.settings.len(),
+            t("oneclient.actions.modpacks.shared_settings.one"),
+            t("oneclient.actions.modpacks.shared_settings.other"),
+        ));
+    }
+
     ModpackConfirm {
-        notices: prepared.notices().to_vec(),
+        notices,
         pack_name,
         version,
         instance_name: prepared.instance_name.clone(),
@@ -217,6 +240,10 @@ fn confirm_view(prepared: &PreparedModpack) -> ModpackConfirm {
         summary: prepared.summary(),
         import: None,
         flagged: prepared.flagged.clone(),
+        shared: super::share::share_preview(&prepared.source),
+        unlisted: prepared.unlisted.clone(),
+        mods_unchecked: prepared.mods_unchecked,
+        mods_unconfirmed: prepared.mods_unconfirmed,
     }
 }
 
@@ -362,29 +389,34 @@ impl Actions {
         }
         let launcher_jobs = super::external_import::take_waiting();
         if !launcher_jobs.is_empty() {
-            self.import_external_instances(launcher_jobs);
+            self.start_external_imports(launcher_jobs);
             return;
         }
         let next = waiting().pop_front();
-        if let Some(next) = next {
-            self.start_modpack(next, true);
+        if let Some((source, choices)) = next {
+            self.start_modpack(source, choices, true);
         }
     }
 
     pub fn install_modpack(&self, source: ModpackSource) {
+        REVIEWED.lock().unwrap_or_else(PoisonError::into_inner).take();
+        self.install_modpack_with(source, PackChoices::default());
+    }
+
+    pub fn install_modpack_with(&self, source: ModpackSource, choices: PackChoices) {
         if matches!(source, ModpackSource::File(_))
             && (super::external_import::import_running() || !modpack_job_idle())
         {
-            waiting().push_back(source);
+            waiting().push_back((source, choices));
             self.notify(t("oneclient.actions.modpacks.queued.title"))
                 .body(t("oneclient.actions.modpacks.queued.body"))
                 .send();
             return;
         }
-        self.start_modpack(source, false);
+        self.start_modpack(source, choices, false);
     }
 
-    fn start_modpack(&self, source: ModpackSource, queued: bool) {
+    fn start_modpack(&self, source: ModpackSource, choices: PackChoices, queued: bool) {
         if !self.claim_modpack_job(None) {
             return;
         }
@@ -404,8 +436,9 @@ impl Actions {
             ModpackSource::File(_) => false,
         };
 
+        let reviewed = take_reviewed_pack(&source);
         let actions = self.clone();
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else {
                 actions.release_modpack_job();
                 return;
@@ -414,6 +447,9 @@ impl Actions {
             let prepared = off_ui({
                 let state = state.clone();
                 async move {
+                    if let Some(reviewed) = reviewed {
+                        return Ok(reviewed);
+                    }
                     let session = GroupedProgressSession::start(
                         &state.services.events,
                         t("oneclient.actions.modpacks.reading"),
@@ -425,6 +461,10 @@ impl Actions {
             })
             .await;
 
+            let prepared = prepared.map(|mut prepared| {
+                prepared.choices = choices;
+                prepared
+            });
             match prepared {
                 Ok(prepared) if from_browser && prepared.flagged.is_none() => {
                     actions.run_modpack_job(ModpackJob::Install(Box::new(prepared)));
@@ -479,7 +519,7 @@ impl Actions {
         }
 
         let actions = self.clone();
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else {
                 actions.release_modpack_job();
                 return;
@@ -558,7 +598,7 @@ impl Actions {
         self.lock_modpack_cluster(cluster_id);
 
         let actions = self.clone();
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else {
                 actions.release_modpack_job();
                 return;
@@ -601,10 +641,59 @@ impl Actions {
         });
     }
 
+    pub fn take_offered_bundles(&self, cluster_id: ClusterId, name: String) {
+        if self.refuse_during_update_check(cluster_id)
+            || self.refuse_while_running(cluster_id)
+            || !self.claim_modpack_job(Some(cluster_id))
+        {
+            return;
+        }
+        let actions = self.clone();
+        spawn_global(async move {
+            if actions.refuse_during_sync(cluster_id).await {
+                return;
+            }
+            actions.lock_modpack_cluster(cluster_id);
+            let failure = match launcher::state() {
+                Ok(state) => off_ui(async move {
+                    crate::hooks::turn_on_bundles(&state, cluster_id, None).await
+                })
+                .await,
+                Err(err) => Some(err.to_string()),
+            };
+            crate::hooks::invalidate_cluster_queries().await;
+            if let Some(reason) = failure {
+                actions
+                    .notify(tf("oneclient.mutations.take_bundles_failed", &[&name]))
+                    .body(reason)
+                    .error()
+                    .send();
+            }
+            actions.release_modpack_job();
+        });
+    }
+
+    async fn refuse_during_sync(&self, cluster_id: ClusterId) -> bool {
+        let syncing = crate::hooks::sync_actions::sync_launch_block(cluster_id)
+            .await
+            .is_some();
+        if syncing {
+            self.notify(t("oneclient.actions.launch.syncing"))
+                .body(t("oneclient.actions.modpacks.sync_busy"))
+                .error()
+                .send();
+            self.release_modpack_job();
+        }
+        syncing
+    }
+
     pub fn cancel_modpack(&self) {
         self.with_engine(|app| app.notifications.close_modpack_confirm());
         let waiting = with_slot(|slot| {
-            matches!(slot, JobSlot::AwaitingConfirm(_) | JobSlot::AwaitingImport(_))
+            matches!(
+                slot,
+                JobSlot::AwaitingConfirm(_) | JobSlot::AwaitingImport(_)
+            )
         });
         if waiting {
             self.release_modpack_job();
@@ -666,7 +755,7 @@ impl Actions {
 
     fn run_modpack_job(&self, job: ModpackJob) {
         let actions = self.clone();
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else {
                 actions.release_modpack_job();
                 return;
@@ -704,6 +793,9 @@ impl Actions {
                     *cluster_id
                 }
             };
+            if actions.refuse_during_sync(cluster_id).await {
+                return;
+            }
             actions.lock_modpack_cluster(cluster_id);
 
             let (job, outcome) = off_ui({
@@ -747,6 +839,19 @@ impl Actions {
 
             match outcome {
                 Ok(ModpackCluster { cluster, report }) => {
+                    if let ModpackJob::Install(prepared) = &job {
+                        actions.link_installed(&prepared.source, cluster.id).await;
+                        if let Some(bundles) = &prepared.choices.bundles {
+                            crate::hooks::take_bundles(
+                                &actions,
+                                &state,
+                                cluster.id,
+                                &cluster.name,
+                                bundles,
+                            )
+                            .await;
+                        }
+                    }
                     events.signal(oneclient_events::Signal::ClustersChanged);
                     crate::hooks::invalidate_cluster_queries().await;
                     notify_outcome(&actions, &job, &cluster.name, &report);
@@ -842,20 +947,24 @@ impl Actions {
                 }
             }
 
-            if let ModpackJob::Import { alternatives, .. } = job {
-                for alternative in alternatives {
-                    let Some(version_id) = alternative.version_id else {
-                        continue;
-                    };
-                    actions.start_install(
-                        cluster_id,
-                        alternative.provider,
-                        alternative.project_id,
-                        version_id,
-                        None,
-                        false,
-                    );
-                }
+            let alternatives = match job {
+                ModpackJob::Import { alternatives, .. } => alternatives,
+                ModpackJob::Install(prepared) => prepared.choices.alternatives,
+                _ => Vec::new(),
+            };
+            for alternative in alternatives {
+                let Some(version_id) = alternative.version_id else {
+                    continue;
+                };
+                actions.start_install(
+                    cluster_id,
+                    alternative.provider,
+                    alternative.project_id,
+                    version_id,
+                    None,
+                    false,
+                    crate::install::IncompatibleMode::Refuse,
+                );
             }
             actions.release_modpack_job();
         });
@@ -910,7 +1019,7 @@ impl Actions {
         files: Vec<BlockedFile>,
     ) {
         let actions = self.clone();
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
 
             let imported = off_ui({
@@ -1016,20 +1125,6 @@ fn notify_outcome(
         .send();
 }
 
-pub(crate) fn listed(names: impl Iterator<Item = String>) -> String {
-    let names: Vec<String> = names.collect();
-    let shown = names
-        .iter()
-        .take(MAX_LISTED)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
-    match names.len().saturating_sub(MAX_LISTED) {
-        0 => shown,
-        extra => tf("oneclient.actions.listed.more", &[&shown, &extra]),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1080,7 +1175,11 @@ mod tests {
                 },
                 instance_name: "Pack".to_string(),
                 flagged: None,
+                unlisted: Vec::new(),
+                mods_unchecked: false,
+                mods_unconfirmed: 0,
                 share: None,
+                choices: Default::default(),
             },
             cluster_id: 1,
             cluster_name: "Cluster".to_string(),
@@ -1103,7 +1202,10 @@ mod tests {
             flagged("kept", Vec::new()),
             flagged("skipped", Vec::new()),
             flagged("defaulted", Vec::new()),
-            flagged("replaced", vec![alternative("unresolved", None), swap.clone()]),
+            flagged(
+                "replaced",
+                vec![alternative("unresolved", None), swap.clone()],
+            ),
             flagged("replaced-again", vec![swap.clone()]),
             flagged("replaced-missing", vec![swap.clone()]),
             flagged("replaced-unresolved", vec![alternative("unresolved", None)]),

@@ -7,11 +7,12 @@ use std::sync::Arc;
 use freya::radio::RadioChannel;
 use oneclient_common::domain::ProviderId;
 use oneclient_content::packages::release_migration::ReleaseMigrationPlan;
-use oneclient_core::clusters::Cluster;
+use oneclient_core::clusters::{Cluster, DirTarget};
 use oneclient_core::relocate::{RelocationOutcome, RelocationPlan};
 use oneclient_core::settings::LauncherSettings;
 use oneclient_events::LaunchStage;
 
+use crate::chat::ChatState;
 use crate::notifications::{InboxEntry, NotificationState, PendingPrompt};
 
 /// Writing through a channel wakes only the components that subscribed to it
@@ -25,13 +26,46 @@ pub enum AppChannel {
     ControlCenter,
     MicrosoftLogin,
     Installs,
+    Chat,
+    ChatRoster,
+    ChatPresence,
+    Social,
     StorageScan,
     Relocation,
     PendingLaunch,
     ReleaseMigration,
+    CloudSync,
+    Share,
 }
 
 impl RadioChannel<AppState> for AppChannel {}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SocialTab {
+    #[default]
+    Chat,
+    Party,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum InviteJoinPrompt {
+    Pick {
+        invite_id: i32,
+        clusters: Vec<i64>,
+    },
+    Create {
+        invite_id: i32,
+        version: String,
+        loader: oneclient_common::GameLoader,
+        oneclient: bool,
+        unlinked: bool,
+    },
+    Custom {
+        invite_id: i32,
+        version: String,
+        loader: oneclient_common::GameLoader,
+    },
+}
 
 #[derive(Default)]
 pub struct AppState {
@@ -47,13 +81,64 @@ pub struct AppState {
     pub game: GameState,
     pub account_switcher_open: bool,
     pub control_center_open: bool,
+    pub social_open: bool,
+    pub social_popped_notice: bool,
+    pub social_tab: SocialTab,
+    pub invite_join: Option<InviteJoinPrompt>,
     pub microsoft_login: Option<LoginProgress>,
     pub installs: InstallState,
+    pub chat: ChatState,
     pub storage_scan: Option<StorageScanProgress>,
     pub relocation: RelocationState,
     pub pending_launch: Option<String>,
+    pub pending_share: Option<String>,
     pub release_migration: Option<ReleaseMigrationPrompt>,
     pub release_migration_checking: HashSet<i64>,
+    pub cloud_sync: CloudSyncState,
+    pub shares: HashMap<i64, ShareProgress>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShareProgress {
+    Working,
+    Ready(ShareReady),
+    Stopping(ShareReady),
+    Stopped,
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShareReady {
+    pub code: String,
+    pub link: String,
+    pub updated: bool,
+    pub expires: Option<String>,
+    pub details: String,
+    pub incomplete: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OwnerShare {
+    pub ready: ShareReady,
+    pub options: oneclient_core::clusters::ExportOptions,
+    pub content_changed: bool,
+    pub settings_changed: bool,
+    pub behind: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum OwnerCheck {
+    Checking,
+    NotShared,
+    Shared(OwnerShare),
+    Unknown(ShareReady),
+    Collaborator(ShareReady),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CloudSyncState {
+    pub signed_in: bool,
+    pub statuses: HashMap<i64, oneclient_core::sync::SyncStatus>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,35 +156,115 @@ pub enum ReleasePlanState {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MigrationDirection {
+    Into,
+    From,
+}
+
+#[must_use]
+pub fn opening_direction(
+    inbound: &[Cluster],
+    outbound: &[Cluster],
+    wanted: MigrationDirection,
+    picked: Option<i64>,
+) -> Option<MigrationDirection> {
+    let list = |direction: MigrationDirection| match direction {
+        MigrationDirection::Into => inbound,
+        MigrationDirection::From => outbound,
+    };
+    if let Some(id) = picked {
+        return list(wanted)
+            .iter()
+            .any(|cluster| cluster.id == id)
+            .then_some(wanted);
+    }
+    let fallback = match wanted {
+        MigrationDirection::Into => MigrationDirection::From,
+        MigrationDirection::From => MigrationDirection::Into,
+    };
+    [wanted, fallback]
+        .into_iter()
+        .find(|direction| !list(*direction).is_empty())
+}
+
 #[derive(Clone, Debug)]
 pub struct ReleaseMigrationPrompt {
-    pub key: String,
-    pub target: Cluster,
-    pub target_dedicated: bool,
-    pub java_major: Option<u32>,
-    pub sources: Vec<Cluster>,
-    pub selected: i64,
-    pub plans: HashMap<i64, ReleasePlanState>,
+    pub home: Cluster,
+    pub direction: MigrationDirection,
+    pub inbound: Vec<Cluster>,
+    pub outbound: Vec<Cluster>,
+    pub picked_inbound: Option<i64>,
+    pub picked_outbound: Option<i64>,
+    pub plans: HashMap<(i64, i64), ReleasePlanState>,
+    pub java: HashMap<i64, u32>,
     pub origin: PromptOrigin,
 }
 
 impl ReleaseMigrationPrompt {
     #[must_use]
+    pub fn others(&self) -> &[Cluster] {
+        match self.direction {
+            MigrationDirection::Into => &self.inbound,
+            MigrationDirection::From => &self.outbound,
+        }
+    }
+
+    #[must_use]
+    pub fn other(&self) -> Option<&Cluster> {
+        let picked = match self.direction {
+            MigrationDirection::Into => self.picked_inbound,
+            MigrationDirection::From => self.picked_outbound,
+        };
+        let others = self.others();
+        picked
+            .and_then(|id| others.iter().find(|cluster| cluster.id == id))
+            .or_else(|| others.first())
+    }
+
+    #[must_use]
     pub fn source(&self) -> Option<&Cluster> {
-        self.sources
-            .iter()
-            .find(|cluster| cluster.id == self.selected)
+        match self.direction {
+            MigrationDirection::Into => self.other(),
+            MigrationDirection::From => self.other().map(|_| &self.home),
+        }
+    }
+
+    #[must_use]
+    pub fn target(&self) -> Option<&Cluster> {
+        match self.direction {
+            MigrationDirection::Into => self.other().map(|_| &self.home),
+            MigrationDirection::From => self.other(),
+        }
+    }
+
+    #[must_use]
+    pub fn pair(&self) -> Option<(i64, i64)> {
+        Some((self.source()?.id, self.target()?.id))
+    }
+
+    #[must_use]
+    pub fn java_major(&self) -> Option<u32> {
+        self.java.get(&self.target()?.id).copied()
+    }
+
+    #[must_use]
+    pub fn can_copy_configs(&self) -> bool {
+        self.source()
+            .zip(self.target())
+            .is_some_and(|(source, target)| !source.shares_dir_with(target))
     }
 
     #[must_use]
     pub fn plan(&self) -> Option<&ReleasePlanState> {
-        self.plans.get(&self.selected)
+        self.plans.get(&self.pair()?)
     }
 
     #[must_use]
     pub fn is_cross_loader(&self) -> bool {
         self.source()
-            .is_some_and(|source| source.mc_loader != self.target.mc_loader)
+            .zip(self.target())
+            .is_some_and(|(source, target)| source.mc_loader != target.mc_loader)
     }
 }
 
@@ -124,9 +289,20 @@ pub struct InstallState {
     missing_lookups: HashSet<(i64, String)>,
     missing_found: HashMap<(i64, String), String>,
     pub flagged: Option<FlaggedInstallPrompt>,
+    pub incompatible: Option<IncompatibleInstallPrompt>,
     pub modpack_busy: bool,
     pub modpack_project: Option<(ProviderId, String)>,
     pub modpack_cluster: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct IncompatibleInstallPrompt {
+    pub cluster_id: i64,
+    pub provider: ProviderId,
+    pub project_id: String,
+    pub version_id: String,
+    pub name: String,
+    pub allow_flagged: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -139,6 +315,7 @@ pub struct FlaggedInstallPrompt {
     pub mc_version: String,
     pub explanation: Option<String>,
     pub alternatives: Vec<oneclient_content::packages::ResolvedAlternative>,
+    pub incompatible: crate::install::IncompatibleMode,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -305,27 +482,29 @@ pub struct GameState {
     /// Launches started from the UI but not yet answered by core which takes a few
     /// hundred ms every click in that window otherwise spawns its own game
     pending: HashSet<i64>,
-    shared_syncs: HashSet<i64>,
+    shared_syncs: HashMap<i64, Vec<DirTarget>>,
     update_checks: HashSet<i64>,
 }
 
 impl GameState {
-    pub fn set_shared_sync(&mut self, cluster_id: i64, syncing: bool) {
-        if syncing {
-            self.shared_syncs.insert(cluster_id);
-        } else {
-            self.shared_syncs.remove(&cluster_id);
-        }
+    pub fn start_shared_sync(&mut self, cluster_id: i64, folders: Vec<DirTarget>) {
+        self.shared_syncs.insert(cluster_id, folders);
+    }
+
+    pub fn end_shared_sync(&mut self, cluster_id: i64) {
+        self.shared_syncs.remove(&cluster_id);
     }
 
     #[must_use]
     pub fn is_syncing_shared(&self, cluster_id: i64) -> bool {
-        self.shared_syncs.contains(&cluster_id)
+        self.shared_syncs.contains_key(&cluster_id)
     }
 
     #[must_use]
-    pub fn any_shared_sync(&self) -> bool {
-        !self.shared_syncs.is_empty()
+    pub fn shared_sync_touches(&self, folder: &DirTarget) -> bool {
+        self.shared_syncs
+            .values()
+            .any(|folders| folders.contains(folder))
     }
 
     #[must_use]
@@ -451,6 +630,40 @@ mod tests {
     use super::*;
     use crate::view::app::{launch_button_state, shared_dir_taken};
     use crate::view::onboarding::test_support::cluster;
+
+    #[test]
+    fn migration_direction_decides_source_and_target() {
+        let mut prompt = ReleaseMigrationPrompt {
+            home: cluster(1),
+            direction: MigrationDirection::Into,
+            inbound: vec![cluster(2), cluster(3)],
+            outbound: vec![cluster(4)],
+            picked_inbound: Some(3),
+            picked_outbound: Some(99),
+            plans: HashMap::new(),
+            java: HashMap::new(),
+            origin: PromptOrigin::Manual,
+        };
+        assert_eq!(prompt.pair(), Some((3, 1)));
+
+        prompt.direction = MigrationDirection::From;
+        assert_eq!(prompt.pair(), Some((1, 4)));
+
+        prompt.outbound.clear();
+        assert_eq!(prompt.pair(), None);
+    }
+
+    #[test]
+    fn migration_opens_only_on_the_picked_partner() {
+        use MigrationDirection::{From, Into};
+        let inbound = [cluster(2)];
+        let outbound = [cluster(3)];
+        assert_eq!(opening_direction(&inbound, &outbound, From, Some(3)), Some(From));
+        assert_eq!(opening_direction(&inbound, &outbound, From, Some(9)), None);
+        assert_eq!(opening_direction(&inbound, &[], From, Some(3)), None);
+        assert_eq!(opening_direction(&inbound, &[], From, None), Some(Into));
+        assert_eq!(opening_direction(&[], &[], Into, None), None);
+    }
 
     #[test]
     fn a_second_click_is_refused_before_core_answers() {
@@ -717,19 +930,25 @@ mod tests {
         let shared = cluster(1);
         let dedicated = Cluster {
             kind: oneclient_db::models::ClusterKind::Vanilla,
+            dir_target: DirTarget::Dedicated,
             ..cluster(2)
         };
-        let clusters = [shared, dedicated];
+        let elsewhere = Cluster {
+            dir_target: DirTarget::Shared(Some("Friends".to_string())),
+            ..cluster(4)
+        };
+        let clusters = [shared, dedicated, elsewhere];
 
-        game.set_shared_sync(3, true);
+        game.start_shared_sync(3, vec![DirTarget::Shared(None), DirTarget::Dedicated]);
         assert!(shared_dir_taken(&game, &clusters, 1));
         assert!(!shared_dir_taken(&game, &clusters, 2));
+        assert!(!shared_dir_taken(&game, &clusters, 4));
         assert_eq!(
             launch_button_state(&game, 3, false, false),
             ("Syncing", false)
         );
 
-        game.set_shared_sync(3, false);
+        game.end_shared_sync(3);
         assert!(!shared_dir_taken(&game, &clusters, 1));
     }
 }

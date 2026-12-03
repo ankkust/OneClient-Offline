@@ -19,7 +19,7 @@ use crate::hooks::{
 };
 use crate::i18n::{t, tf};
 use crate::routes::Route;
-use crate::theme::colors;
+use crate::theme::{colors, rounded, text_size};
 use crate::ui::{
     border_all_color, fixed_grid, grid_columns_for_width, last_played_label, window_logical_size,
 };
@@ -180,7 +180,7 @@ impl Component for Clusters {
                         .child(
                             label()
                                 .text(t("oneclient.clusters.page.syncing"))
-                                .font_size(16.)
+                                .font_size(text_size(16.))
                                 .color(colors::fg_secondary()),
                         ),
                 )
@@ -357,7 +357,7 @@ impl Component for Clusters {
                     major: line.major,
                     key: parsed.and_then(|p| p.key()),
                     loader: cluster.mc_loader,
-                    user_created: cluster.user_created,
+                    has_own_name: cluster.has_own_name(),
                     base: Sidebar {
                         picker: line_picker(line, &cluster, &clusters_for_line, active_id),
                         description: cluster.description.clone(),
@@ -453,7 +453,7 @@ impl Component for Clusters {
                                     .append_children(nothing_shown.then(|| {
                                         label()
                                             .text(t("oneclient.clusters.page.no_matches"))
-                                            .font_size(13.)
+                                            .font_size(text_size(13.))
                                             .color(colors::fg_secondary())
                                             .into_element()
                                     })),
@@ -491,7 +491,7 @@ fn cluster_caption(cluster: &Cluster) -> String {
 }
 
 fn picker_caption(cluster: &Cluster) -> String {
-    if cluster.user_created {
+    if cluster.has_own_name() {
         format!("{} \u{b7} {}", cluster.name, cluster_caption(cluster))
     } else {
         cluster_caption(cluster)
@@ -542,14 +542,14 @@ pub(crate) fn section_header(title: &str, caption: &str) -> Element {
         .child(
             label()
                 .text(title.to_string())
-                .font_size(14.)
+                .font_size(text_size(14.))
                 .font_weight(FontWeight::MEDIUM)
                 .color(colors::fg_primary()),
         )
         .child(
             label()
                 .text(caption.to_string())
-                .font_size(12.)
+                .font_size(text_size(12.))
                 .color(colors::fg_secondary()),
         )
         .into_element()
@@ -572,7 +572,7 @@ pub(crate) fn toolbar(
                 .width(Size::auto())
                 .height(Size::fill())
                 .spacing(24.)
-                .font_size(14.)
+                .font_size(text_size(14.))
                 .tabs(tabs),
         )
         .child(rect().width(Size::flex(1.0)))
@@ -633,6 +633,8 @@ fn layout_toggle(layout: State<ViewLayout>) -> Element {
 
 pub(crate) fn search_input(query: State<String>, width: Size) -> Element {
     TextInput::new(query)
+        .search()
+        .clearable()
         .width(width)
         .height(Size::px(34.))
         .placeholder(t("oneclient.clusters.page.search"))
@@ -655,12 +657,13 @@ fn line_picker(
         return None;
     }
 
-    let options: Vec<String> = siblings.iter().map(picker_caption).collect();
     let current = siblings
         .iter()
-        .position(|c| c.id == cluster.id)
-        .unwrap_or(0);
-    let ids: Vec<i64> = siblings.iter().map(|c| c.id).collect();
+        .find(|c| c.id == cluster.id)
+        .unwrap_or(&siblings[0]);
+    let others: Vec<&Cluster> = siblings.iter().filter(|c| c.id != current.id).collect();
+    let options: Vec<String> = others.iter().map(|c| picker_caption(c)).collect();
+    let ids: Vec<i64> = others.iter().map(|c| c.id).collect();
 
     Some(
         rect()
@@ -673,12 +676,12 @@ fn line_picker(
                         "oneclient.clusters.page.instances_on",
                         &[&siblings.len(), &line_title(line, siblings)],
                     ))
-                    .font_size(12.)
+                    .font_size(text_size(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .color(colors::fg_secondary()),
             )
             .child(
-                Dropdown::new(options[current].clone(), options)
+                Dropdown::new(picker_caption(current), options)
                     .outlined()
                     .width(Size::fill())
                     .height(Size::px(40.))
@@ -755,7 +758,7 @@ struct LineSidebar {
     major: u32,
     key: Option<VersionKey>,
     loader: GameLoader,
-    user_created: bool,
+    has_own_name: bool,
     base: Sidebar,
 }
 
@@ -765,7 +768,7 @@ impl Component for LineSidebar {
 
         let mut sidebar = self.base.clone();
         if let Some(metadata) = metadata {
-            if !self.user_created {
+            if !self.has_own_name {
                 sidebar.title = metadata.name;
             }
             sidebar.description = sidebar.description.or(metadata.long_description);
@@ -794,7 +797,7 @@ impl Component for Sidebar {
             .height(Size::fill())
             .vertical()
             .content(Content::Flex)
-            .corner_radius(CornerRadius::new_all(20.))
+            .corner_radius(rounded(20.))
             .background(colors::page_elevated())
             .border(border_all_color(1., colors::component_border()))
             .overflow(Overflow::Clip)
@@ -829,14 +832,14 @@ impl Component for Sidebar {
                                     .child(
                                         label()
                                             .text(self.title.clone())
-                                            .font_size(24.)
+                                            .font_size(text_size(24.))
                                             .font_weight(FontWeight::SEMI_BOLD)
                                             .color(colors::fg_strong()),
                                     )
                                     .child(
                                         label()
                                             .text(self.subtitle.clone())
-                                            .font_size(13.)
+                                            .font_size(text_size(13.))
                                             .color(colors::fg_secondary()),
                                     ),
                             )
@@ -845,7 +848,7 @@ impl Component for Sidebar {
                             .append_children(self.description.clone().map(|text| {
                                 label()
                                     .text(text)
-                                    .font_size(12.)
+                                    .font_size(text_size(12.))
                                     .color(colors::fg_secondary())
                                     .into_element()
                             })),
@@ -908,12 +911,12 @@ fn sidebar_art(art: DynamicArt, type_label: &str, height: f32) -> Element {
                 .position(Position::new_absolute().top(14.).left(14.))
                 .layer(Layer::Relative(4))
                 .padding(Gaps::new_symmetric(5., 10.))
-                .corner_radius(CornerRadius::new_all(8.))
+                .corner_radius(rounded(8.))
                 .background(Color::from_af32rgb(0.66, 11, 16, 19))
                 .child(
                     label()
                         .text(type_label.to_string())
-                        .font_size(11.)
+                        .font_size(text_size(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .color(colors::on_media()),
                 ),
@@ -935,13 +938,13 @@ fn meta_list(meta: &[(&'static str, String)]) -> Element {
                 .child(
                     label()
                         .text(key.to_string())
-                        .font_size(13.)
+                        .font_size(text_size(13.))
                         .color(colors::fg_secondary()),
                 )
                 .child(
                     label()
                         .text(value.clone())
-                        .font_size(13.)
+                        .font_size(text_size(13.))
                         .font_weight(FontWeight::MEDIUM)
                         .color(colors::fg_primary()),
                 )
@@ -993,14 +996,14 @@ fn page_header(mut show_create: State<bool>) -> impl IntoElement {
                 .child(
                     label()
                         .text(t("oneclient.clusters.page.title"))
-                        .font_size(32.)
+                        .font_size(text_size(32.))
                         .font_weight(FontWeight::SEMI_BOLD)
                         .color(colors::fg_strong()),
                 )
                 .child(
                     label()
                         .text(t("oneclient.clusters.page.description"))
-                        .font_size(13.)
+                        .font_size(text_size(13.))
                         .color(colors::fg_secondary()),
                 ),
         )
@@ -1020,19 +1023,19 @@ fn sidebar_error(width: f32) -> Element {
         .vertical()
         .padding(16.)
         .spacing(8.)
-        .corner_radius(CornerRadius::new_all(20.))
+        .corner_radius(rounded(20.))
         .border(border_all_color(1., colors::component_border()))
         .background(colors::component_bg())
         .child(
             label()
                 .text(t("oneclient.clusters.page.error.title"))
-                .font_size(14.)
+                .font_size(text_size(14.))
                 .color(colors::fg_secondary()),
         )
         .child(
             label()
                 .text(t("oneclient.clusters.page.error.hint"))
-                .font_size(14.)
+                .font_size(text_size(14.))
                 .color(colors::fg_secondary()),
         )
         .into_element()
