@@ -22,6 +22,8 @@ pub enum AppChannel {
     Settings,
     Notifications,
     Game,
+    /// Streamed game output only; kept off `Game` so stage readers do not wake per log batch
+    GameLogs,
     AccountSwitcher,
     ControlCenter,
     MicrosoftLogin,

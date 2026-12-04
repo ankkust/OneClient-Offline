@@ -71,25 +71,6 @@ impl Component for Startup {
         let terms = use_terms();
         let splash = use_splash();
 
-        let intro = use_animation(|conf| {
-            conf.on_creation(OnCreation::Run);
-            AnimNum::new(0., 1.)
-                .time(620)
-                .ease(Ease::Out)
-                .function(Function::Cubic)
-        });
-
-        let pulse = use_animation(|conf| {
-            conf.on_creation(OnCreation::Run);
-            conf.on_finish(OnFinish::reverse());
-            AnimNum::new(0.82, 1.0)
-                .time(1600)
-                .ease(Ease::InOut)
-                .function(Function::Sine)
-        });
-
-        let logo = use_memo(|| AppAssets::get_bytes("logo.svg").unwrap_or_default());
-
         if launcher.needs_location {
             let _ = RouterContext::get().replace(Route::OnboardingWelcome {});
             return rect().into_element();
@@ -157,7 +138,55 @@ impl Component for Startup {
                 (t("oneclient.startup.starting").to_string(), None, 1)
             };
 
-        let is_error = launcher.error.is_some();
+        StartupScreen {
+            message,
+            detail,
+            step,
+            error: launcher.error.is_some(),
+            snapshots: launcher.snapshots,
+            data_dir: launcher.data_dir.clone(),
+        }
+        .into_element()
+    }
+}
+
+/// The intro and breathing ticks live here so each frame only rebuilds this screen,
+/// not the launcher, notification and terms reads that pick the step above
+#[derive(PartialEq)]
+struct StartupScreen {
+    message: String,
+    detail: Option<String>,
+    step: u8,
+    error: bool,
+    snapshots: usize,
+    data_dir: String,
+}
+
+impl Component for StartupScreen {
+    fn render(&self) -> impl IntoElement {
+        let intro = use_animation(|conf| {
+            conf.on_creation(OnCreation::Run);
+            AnimNum::new(0., 1.)
+                .time(620)
+                .ease(Ease::Out)
+                .function(Function::Cubic)
+        });
+
+        let pulse = use_animation(|conf| {
+            conf.on_creation(OnCreation::Run);
+            conf.on_finish(OnFinish::reverse());
+            AnimNum::new(0.82, 1.0)
+                .time(1600)
+                .ease(Ease::InOut)
+                .function(Function::Sine)
+        });
+
+        let logo = use_memo(|| AppAssets::get_bytes("logo.svg").unwrap_or_default());
+
+        let is_error = self.error;
+        let step = self.step;
+        let message = self.message.clone();
+        let detail = self.detail.clone();
 
         let appear = intro.get().value();
         let rise = (1.0 - appear) * 16.;
@@ -231,11 +260,11 @@ impl Component for Startup {
             content = content
                 .child(rect().height(Size::px(6.)))
                 .child(RecoveryActions {
-                    snapshots: launcher.snapshots,
+                    snapshots: self.snapshots,
                 })
                 .child(
                     label()
-                        .text(tf("oneclient.startup.data_safe", &[&launcher.data_dir]))
+                        .text(tf("oneclient.startup.data_safe", &[&self.data_dir]))
                         .font_size(text_size(11.))
                         .max_lines(2)
                         .color(colors::fg_secondary().with_a(130)),

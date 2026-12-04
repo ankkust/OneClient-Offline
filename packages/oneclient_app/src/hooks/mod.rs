@@ -244,6 +244,14 @@ pub fn use_game_snapshot() -> GameState {
     use_radio(AppChannel::Game).read().game.clone()
 }
 
+/// Subscribes to the log-only channel as well, since log batches skip `Game`
+pub fn use_game_logs(cluster_id: i64) -> std::sync::Arc<Vec<std::sync::Arc<str>>> {
+    use_radio(AppChannel::GameLogs)
+        .read()
+        .game
+        .logs_for(cluster_id)
+}
+
 pub fn use_installs_snapshot() -> InstallState {
     use_radio(AppChannel::Installs).read().installs.clone()
 }

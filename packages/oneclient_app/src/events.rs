@@ -148,7 +148,7 @@ impl EventPump {
 
     fn flush_game_logs(&mut self, pending_logs: &mut Vec<(i64, String)>) {
         if !pending_logs.is_empty() {
-            let mut guard = self.station.write_channel(AppChannel::Game);
+            let mut guard = self.station.write_channel(AppChannel::GameLogs);
             append_game_logs(&mut guard.game, pending_logs.drain(..));
         }
     }

@@ -134,6 +134,9 @@ impl PartialEq for ClusterCard {
             && self.cluster.cover_path == other.cluster.cover_path
             && self.cluster.linked_modpack_hash == other.cluster.linked_modpack_hash
             && self.cluster.mc_loader == other.cluster.mc_loader
+            && self.cluster.mc_version == other.cluster.mc_version
+            && self.cluster.folder_name == other.cluster.folder_name
+            && self.cluster.kind == other.cluster.kind
             && self.index == other.index
             && self.items == other.items
             && self.progress == other.progress
@@ -141,6 +144,47 @@ impl PartialEq for ClusterCard {
 }
 
 impl Component for ClusterCard {
+    fn render(&self) -> impl IntoElement {
+        let eased = stagger_eased(self.progress, self.index, self.items);
+        let rise = (1.0 - eased) * CARD_RISE_PX;
+
+        rect()
+            .key(self.cluster.id)
+            .width(Size::flex(1.0))
+            .max_width(Size::px(MAX_CARD_WIDTH_PX))
+            .height(Size::fill())
+            .offset_y(rise)
+            .opacity(eased)
+            .child(ClusterCardBody {
+                cluster: self.cluster.clone(),
+            })
+    }
+
+    fn render_key(&self) -> DiffKey {
+        self.key.clone().or(self.default_key())
+    }
+}
+
+/// Everything but the intro motion, so the per-frame stagger only re-renders the wrapper
+/// above and the art, badge lookup and borders stay put while the cards rise in
+struct ClusterCardBody {
+    cluster: Cluster,
+}
+
+impl PartialEq for ClusterCardBody {
+    fn eq(&self, other: &Self) -> bool {
+        self.cluster.id == other.cluster.id
+            && self.cluster.name == other.cluster.name
+            && self.cluster.cover_path == other.cluster.cover_path
+            && self.cluster.linked_modpack_hash == other.cluster.linked_modpack_hash
+            && self.cluster.mc_loader == other.cluster.mc_loader
+            && self.cluster.mc_version == other.cluster.mc_version
+            && self.cluster.folder_name == other.cluster.folder_name
+            && self.cluster.kind == other.cluster.kind
+    }
+}
+
+impl Component for ClusterCardBody {
     fn render(&self) -> impl IntoElement {
         let mut active_id = use_active_cluster_id();
         let active = *active_id.read() == Some(self.cluster.id);
@@ -150,9 +194,6 @@ impl Component for ClusterCard {
         let a11y_id = use_a11y();
         let focus = use_focus(a11y_id);
         let focused = focus().is_focused();
-
-        let eased = stagger_eased(self.progress, self.index, self.items);
-        let rise = (1.0 - eased) * CARD_RISE_PX;
 
         let title = self.cluster.name.clone();
 
@@ -190,13 +231,12 @@ impl Component for ClusterCard {
             context.into_element()
         });
 
+        // Relative(-1) cancels this extra level so the card paints on the layer it had
+        // before the split and its shadow keeps the same stacking against the tile
         rect()
-            .key(self.cluster.id)
-            .width(Size::flex(1.0))
-            .max_width(Size::px(MAX_CARD_WIDTH_PX))
+            .width(Size::fill())
             .height(Size::fill())
-            .offset_y(rise)
-            .opacity(eased)
+            .layer(Layer::Relative(-1))
             .child(
                 rect()
                     .width(Size::fill())
@@ -318,10 +358,6 @@ impl Component for ClusterCard {
                     ),
             )
             .maybe_child(menu_overlay)
-    }
-
-    fn render_key(&self) -> DiffKey {
-        self.key.clone().or(self.default_key())
     }
 }
 
