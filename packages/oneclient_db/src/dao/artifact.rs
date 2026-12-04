@@ -22,6 +22,27 @@ pub async fn get_artifact_by_hash(
     .await
 }
 
+/// One round trip for every hash a launch links, instead of a lookup per mod
+pub async fn get_artifacts_by_hashes(
+    pool: &SqlitePool,
+    hashes: &[&str],
+) -> Result<Vec<ArtifactRow>, sqlx::Error> {
+    if hashes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let hashes = serde_json::to_string(hashes).unwrap_or_else(|_| "[]".to_owned());
+    sqlx::query_as::<_, ArtifactRow>(
+        r#"
+		SELECT hash, content_type, path, file_name, size_bytes
+		FROM artifacts
+		WHERE hash IN (SELECT value FROM json_each(?))
+		"#,
+    )
+    .bind(hashes)
+    .fetch_all(pool)
+    .await
+}
+
 pub async fn insert_artifact(
     pool: &SqlitePool,
     hash: &str,

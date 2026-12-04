@@ -255,7 +255,11 @@ async fn start(
 
     let mc_version = oneclient_common::version::normalize_mc_version_input(&cluster.mc_version);
 
-    let (version, updated, loader_version, version_info) = {
+    // Wait out an install or repair in flight, which this used to do on the metadata lock,
+    // so a Ready cluster on the same version never launches over files still being written
+    drop(crate::clusters::prepare::PREPARE_LOCK.lock().await);
+
+    let (version, updated, loader_version) = {
         let mut metadata = state.metadata.lock().await;
 
         let (version, _index, updated) =
@@ -270,7 +274,13 @@ async fn start(
         )
         .await?;
 
-        let version_info = download_version_info(
+        (version, updated, loader_version)
+    };
+
+    // Fetched after the metadata lock is released so the version pickers are not held up
+    let version_info = {
+        let _fetch = crate::clusters::prepare::VERSION_INFO_LOCK.lock().await;
+        download_version_info(
             &state.services.mc(),
             Some(&progress),
             &version,
@@ -278,9 +288,7 @@ async fn start(
             loader_version.as_ref(),
             false,
         )
-        .await;
-
-        (version, updated, loader_version, version_info)
+        .await
     };
 
     let version_info = match version_info {

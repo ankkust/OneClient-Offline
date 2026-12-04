@@ -16,7 +16,14 @@ use oneclient_cluster::ClusterStage;
 use oneclient_common::paths;
 use oneclient_events::GroupedProgressSession;
 use oneclient_java::JavaRuntime;
-use oneclient_mc::MetadataStore;
+
+/// Serialises installs against each other (shared assets, libraries, Java and the
+/// processors) without holding the metadata lock the version pickers also wait on
+pub(crate) static PREPARE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Version and loader profile fetches publish into a shared cache, so they stay one at a
+/// time as they were under the metadata lock, just without blocking the manifest readers
+pub(crate) static VERSION_INFO_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tracing::instrument(skip(state, shared_progress))]
 pub async fn prepare_cluster_locked(
@@ -27,10 +34,9 @@ pub async fn prepare_cluster_locked(
     auto_install_java: bool,
     shared_progress: Option<&GroupedProgressSession>,
 ) -> LauncherResult<Cluster> {
-    let mut metadata = state.metadata.lock().await;
+    let _prepare = PREPARE_LOCK.lock().await;
     prepare_cluster(
         state,
-        &mut metadata,
         cluster_id,
         force,
         search_for_java,
@@ -42,7 +48,6 @@ pub async fn prepare_cluster_locked(
 
 pub async fn prepare_cluster(
     state: &Arc<LauncherState>,
-    metadata: &mut MetadataStore,
     cluster_id: i64,
     force: bool,
     search_for_java: bool,
@@ -78,7 +83,6 @@ pub async fn prepare_cluster(
 
     let result = install_cluster(
         state,
-        metadata,
         &cluster,
         progress,
         force,
@@ -187,7 +191,7 @@ pub(crate) async fn cluster_version_info(
     let cluster = state.clusters.get(cluster_id).await?;
     let mc_version = oneclient_common::version::normalize_mc_version_input(&cluster.mc_version);
 
-    let info = {
+    let (version, loader_version) = {
         let mut metadata = state.metadata.lock().await;
         let (version, _index, _updated) =
             resolve_minecraft_version(&mut metadata, &state.services.mc(), &mc_version)
@@ -202,6 +206,10 @@ pub(crate) async fn cluster_version_info(
             cluster.mc_loader_version.as_deref(),
         )
         .await?;
+        (version, loader_version)
+    };
+    let info = {
+        let _fetch = VERSION_INFO_LOCK.lock().await;
         download_version_info(
             &state.services.mc(),
             None,
@@ -245,7 +253,7 @@ pub async fn estimate_cluster_download(
     let cluster = state.clusters.get(cluster_id).await?;
     let mc_version = oneclient_common::version::normalize_mc_version_input(&cluster.mc_version);
 
-    let info = {
+    let (version, loader_version) = {
         let mut metadata = state.metadata.lock().await;
         let (version, _index, _updated) =
             resolve_minecraft_version(&mut metadata, &state.services.mc(), &mc_version).await?;
@@ -257,6 +265,10 @@ pub async fn estimate_cluster_download(
             cluster.mc_loader_version.as_deref(),
         )
         .await?;
+        (version, loader_version)
+    };
+    let info = {
+        let _fetch = VERSION_INFO_LOCK.lock().await;
         download_version_info(
             &state.services.mc(),
             None,
@@ -288,10 +300,9 @@ pub async fn estimate_cluster_download(
     Ok(total)
 }
 
-#[tracing::instrument(skip(state, metadata, cluster, progress), fields(cluster_id = cluster.id))]
+#[tracing::instrument(skip(state, cluster, progress), fields(cluster_id = cluster.id))]
 async fn install_cluster(
     state: &Arc<LauncherState>,
-    metadata: &mut MetadataStore,
     cluster: &Cluster,
     progress: &GroupedProgressSession,
     force: bool,
@@ -303,27 +314,35 @@ async fn install_cluster(
 
     let mc_version = oneclient_common::version::normalize_mc_version_input(&cluster.mc_version);
 
-    let (version, _version_index, minecraft_updated) =
-        resolve_minecraft_version(metadata, &state.services.mc(), &mc_version).await?;
+    // Only the manifest lookups need the metadata store; the downloads below run without it
+    let (version, minecraft_updated, loader_version) = {
+        let mut metadata = state.metadata.lock().await;
+        let (version, _version_index, minecraft_updated) =
+            resolve_minecraft_version(&mut metadata, &state.services.mc(), &mc_version).await?;
 
-    let loader_version = get_loader_version(
-        metadata,
-        &state.services.mc(),
-        &mc_version,
-        cluster.mc_loader,
-        cluster.mc_loader_version.as_deref(),
-    )
-    .await?;
+        let loader_version = get_loader_version(
+            &mut metadata,
+            &state.services.mc(),
+            &mc_version,
+            cluster.mc_loader,
+            cluster.mc_loader_version.as_deref(),
+        )
+        .await?;
+        (version, minecraft_updated, loader_version)
+    };
 
-    let mut version_info = download_version_info(
-        &state.services.mc(),
-        Some(progress),
-        &version,
-        cluster.mc_loader,
-        loader_version.as_ref(),
-        force,
-    )
-    .await?;
+    let mut version_info = {
+        let _fetch = VERSION_INFO_LOCK.lock().await;
+        download_version_info(
+            &state.services.mc(),
+            Some(progress),
+            &version,
+            cluster.mc_loader,
+            loader_version.as_ref(),
+            force,
+        )
+        .await?
+    };
 
     let java_major = super::java_override::effective_java_major(state, cluster, &version_info)
         .await

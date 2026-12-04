@@ -390,16 +390,23 @@ async fn desired_global(
     .await?;
 
     for content_type in GLOBAL_TYPES {
-        for row in
-            artifact_dao::list_global_artifacts(&services.db, content_type as i64, &sharing).await?
-        {
+        let rows =
+            artifact_dao::list_global_artifacts(&services.db, content_type as i64, &sharing)
+                .await?;
+        let artifacts = artifacts_by_hash(
+            services,
+            rows.iter()
+                .filter(|row| row.enabled != 0)
+                .map(|row| row.hash.as_str()),
+        )
+        .await?;
+
+        for row in rows {
             if row.enabled == 0 {
                 continue;
             }
 
-            let Some(artifact) =
-                artifact_dao::get_artifact_by_hash(&services.db, &row.hash).await?
-            else {
+            let Some(artifact) = artifacts.get(&row.hash) else {
                 continue;
             };
 
@@ -424,6 +431,20 @@ async fn desired_global(
     }
 
     Ok(desired)
+}
+
+async fn artifacts_by_hash<'a>(
+    services: &LauncherServices,
+    hashes: impl Iterator<Item = &'a str>,
+) -> LauncherResult<HashMap<String, oneclient_db::models::ArtifactRow>> {
+    let hashes: Vec<&str> = hashes.collect();
+    Ok(
+        artifact_dao::get_artifacts_by_hashes(&services.db, &hashes)
+            .await?
+            .into_iter()
+            .map(|artifact| (artifact.hash.clone(), artifact))
+            .collect(),
+    )
 }
 
 fn without_global_entries(mut manifest: MaterializedManifest) -> MaterializedManifest {
@@ -1633,14 +1654,21 @@ async fn desired_linked(
         .filter_map(|link| link.project_id.clone())
         .collect();
     let mut desired = Vec::with_capacity(linked.len());
+    let artifacts = artifacts_by_hash(
+        services,
+        linked
+            .iter()
+            .filter(|link| wanted.contains(&link.content_type))
+            .map(|link| link.hash.as_str()),
+    )
+    .await?;
 
     for link in linked {
         if !wanted.contains(&link.content_type) {
             continue;
         }
 
-        let Some(artifact) = artifact_dao::get_artifact_by_hash(&services.db, &link.hash).await?
-        else {
+        let Some(artifact) = artifacts.get(&link.hash) else {
             continue;
         };
 
