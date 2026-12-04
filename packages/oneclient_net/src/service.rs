@@ -214,6 +214,8 @@ impl RequestClient {
 
                         active_request = current_backup.try_clone().unwrap();
 
+                        // Free the slot while backing off so healthy requests keep flowing
+                        drop(permit);
                         tokio::time::sleep(std::time::Duration::from_millis(500 * retries as u64))
                             .await;
 

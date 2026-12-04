@@ -206,7 +206,7 @@ impl Component for AnimatedAppOutlet {
         });
         let mut last_to = use_state(|| None::<Route>);
 
-        let (_, to, is_transition) = match &*router.read() {
+        let (enter, to, is_transition) = match &*router.read() {
             AnimatedRouterContext::FromTo(from, to) => (enter_kind(from, to), to.clone(), true),
             AnimatedRouterContext::In(to) => (Enter::None, to.clone(), false),
         };
@@ -214,7 +214,13 @@ impl Component for AnimatedAppOutlet {
         if last_to.peek().as_ref() != Some(&to) {
             last_to.set(Some(to.clone()));
             if is_transition {
-                anim.run(AnimDirection::Forward);
+                // Nothing moves on an `Enter::None` swap so settle now instead of ticking a
+                // 430 ms animation that would draw the same frame throughout
+                if enter == Enter::None {
+                    router.write().settle();
+                } else {
+                    anim.run(AnimDirection::Forward);
+                }
             }
         }
 

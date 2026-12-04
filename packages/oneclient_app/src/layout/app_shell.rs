@@ -377,10 +377,15 @@ impl Component for ParallaxArt {
                 let handle = spawn(async move {
                     let window = Platform::get().current_window();
 
-                    const FRAME: std::time::Duration = std::time::Duration::from_millis(33);
+                    const FRAME: std::time::Duration = std::time::Duration::from_millis(16);
+                    // The easing was tuned as 0.12 per 33 ms step; scaling it by elapsed
+                    // time keeps that curve while the art moves at 60 Hz
                     const STEP: f32 = 0.12;
+                    const STEP_PERIOD: f32 = 0.033;
+                    const MAX_DT: f32 = 0.1;
                     const SETTLE: f32 = 0.002;
 
+                    let mut last = std::time::Instant::now();
                     loop {
                         let (tx, ty) = *target.peek();
                         let (cx, cy) = *current.peek();
@@ -388,10 +393,19 @@ impl Component for ParallaxArt {
                         let is_moving = (tx - cx).abs() > SETTLE || (ty - cy).abs() > SETTLE;
                         if !is_moving {
                             target_changed.notified().await;
+                            // Count the wake as one full frame so the art answers right away
+                            last = std::time::Instant::now()
+                                .checked_sub(FRAME)
+                                .unwrap_or_else(std::time::Instant::now);
                             continue;
                         }
 
-                        current.set((cx + (tx - cx) * STEP, cy + (ty - cy) * STEP));
+                        let now = std::time::Instant::now();
+                        let dt = now.duration_since(last).as_secs_f32().min(MAX_DT);
+                        last = now;
+                        let step = 1.0 - (1.0 - STEP).powf(dt / STEP_PERIOD);
+
+                        current.set((cx + (tx - cx) * step, cy + (ty - cy) * step));
                         window.request_redraw();
                         tokio::time::sleep(FRAME).await;
                     }
